@@ -1,0 +1,43 @@
+# Custom queries for postgres_exporter: the CDC health signals Postgres itself knows.
+# Same logic as `make cdc-slot` (cdc/postgres/slot.sql), as numbers Prometheus can store and alert on.
+# Each top-level key becomes a metric prefix: cdc_slot_retained_wal_bytes{slot_name="dbz_app"}, ...
+
+cdc_slot:
+  query: |
+    SELECT slot_name,
+           active::int                                                   AS active,
+           pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)            AS retained_wal_bytes,
+           pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)    AS unconfirmed_wal_bytes,
+           (wal_status = 'lost')::int                                    AS lost
+    FROM pg_replication_slots
+    WHERE slot_type = 'logical'
+  metrics:
+    - slot_name:
+        usage: LABEL
+        description: Replication slot name
+    - active:
+        usage: GAUGE
+        description: 1 if a client (Debezium) is connected to the slot and streaming from it
+    - retained_wal_bytes:
+        usage: GAUGE
+        description: WAL Postgres must keep on disk for this slot (current LSN - restart_lsn). Only grows while the connector is down.
+    - unconfirmed_wal_bytes:
+        usage: GAUGE
+        description: WAL written since the last LSN the connector confirmed (current LSN - confirmed_flush_lsn)
+    - lost:
+        usage: GAUGE
+        description: 1 if Postgres invalidated the slot (max_slot_wal_keep_size exceeded); CDC must re-snapshot
+
+cdc_wal:
+  query: SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0') AS written_bytes
+  metrics:
+    - written_bytes:
+        usage: COUNTER
+        description: Total WAL written by this server (current LSN as bytes). rate() = WAL write throughput.
+
+cdc_heartbeat:
+  query: SELECT EXTRACT(EPOCH FROM now() - max(beat_at)) AS seconds_since_last FROM cdc.heartbeat
+  metrics:
+    - seconds_since_last:
+        usage: GAUGE
+        description: Seconds since Debezium last wrote cdc.heartbeat (every 10 s when healthy)

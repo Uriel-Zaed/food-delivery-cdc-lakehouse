@@ -1,0 +1,13 @@
+# Load every dashboard JSON in /var/lib/grafana/dashboards (mounted from observe/grafana/dashboards).
+# allowUiUpdates: false -> the files are the source of truth; edit JSON, not the UI.
+apiVersion: 1
+providers:
+  - name: cdc
+    folder: CDC
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false
