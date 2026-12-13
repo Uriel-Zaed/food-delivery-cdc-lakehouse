@@ -66,12 +66,17 @@ jobs:
       - run: pip install -e ".[dev]"
       - name: Start the CDC stack and register the connector
         run: make cdc-up
+      # Phase 5a: Prometheus + Grafana, so the e2e suite can check every alert's metric is scraped.
+      - name: Start monitoring and wait for a first scrape of every target
+        run: |
+          make observe-up
+          timeout 180 bash -c 'until [ "$(curl -s localhost:9090/api/v1/targets | grep -o "\"health\":\"up\"" | wc -l)" -ge 4 ]; do sleep 2; done'
       - run: pytest -m e2e
       - name: Contracts vs Postgres and the live Schema Registry
         run: make contracts-check
       - name: Logs on failure
         if: failure()
-        run: docker compose --profile core --profile cdc logs --tail 200 connect redpanda postgres
+        run: docker compose --profile core --profile cdc --profile observe logs --tail 200 connect redpanda postgres prometheus grafana postgres-exporter
 
   docker:
     runs-on: ubuntu-latest
