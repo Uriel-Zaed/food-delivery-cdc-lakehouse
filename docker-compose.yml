@@ -3,8 +3,10 @@
 #   sim   - the order simulator (the "app" writing to Postgres)
 #   cdc   - change data capture: Redpanda (+ Schema Registry), Kafka Connect/Debezium, Console
 #   tools - one-off commands (cdc tail/verify, contracts), run with `docker compose run`
+#   lake  - Phase 3 storage: MinIO (S3 API) and the Iceberg REST catalog
+#   stream - Phase 3 compute: Spark Structured Streaming (CDC -> bronze/silver, real-time metrics)
 #   observe - Prometheus, Grafana and the Postgres exporter (Phase 5a)
-# Later phases add: lake, stream, query, orchestrate.
+# Later phases add: query, orchestrate.
 name: food-delivery
 
 x-sim-env: &sim-env
@@ -74,6 +76,7 @@ services:
       - --smp=1
       - --memory=768M
       - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      # The external address must name the HOST port, or host clients get redirected to 19092.
       - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:${KAFKA_PORT:-19092}
       - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
       - --rpc-addr=redpanda:33145
@@ -180,6 +183,142 @@ services:
       - ./cdc/connectors:/app/cdc/connectors:ro
     mem_limit: 256m
 
+  # ---------------------------------------------------------------- lake (Phase 3)
+  # MinIO: S3-compatible object storage for Iceberg data/metadata files and Spark checkpoints.
+  # MinIO stopped publishing community images in 2025; Chainguard builds it from source.
+  # Pinned by digest (MinIO RELEASE.2026-12-10T19-06-49Z). The image also ships `mc`.
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:8f5871e8b468f4495c6c25abd7823e8b41dd8e74eb3c6befc0447a22bcb24ad5
+    profiles: ["lake", "stream"]
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minio-dev-secret}
+      MC_HOST_local: http://${MINIO_ROOT_USER:-minio}:${MINIO_ROOT_PASSWORD:-minio-dev-secret}@localhost:9000
+      GOMEMLIMIT: 400MiB  # Go GC target, below mem_limit
+    ports:
+      - "${MINIO_PORT:-9000}:9000"          # S3 API
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"  # web console
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    mem_limit: 512m
+    restart: unless-stopped
+
+  # One-shot: create the buckets (idempotent), then exit.
+  minio-init:
+    image: cgr.dev/chainguard/minio@sha256:8f5871e8b468f4495c6c25abd7823e8b41dd8e74eb3c6befc0447a22bcb24ad5
+    profiles: ["lake", "stream"]
+    entrypoint: ["mc"]
+    command: ["mb", "--ignore-existing", "local/warehouse", "local/checkpoints"]
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER:-minio}:${MINIO_ROOT_PASSWORD:-minio-dev-secret}@minio:9000
+    depends_on:
+      minio:
+        condition: service_healthy
+    mem_limit: 128m
+    restart: "no"
+
+  # Iceberg REST catalog: which tables exist and where each one's current metadata.json is.
+  # Its own state lives in Postgres (database iceberg_catalog, created by `make lake-setup`).
+  iceberg-rest:
+    build:
+      context: lake/rest-catalog
+    image: food-delivery-iceberg-rest:local
+    profiles: ["lake", "stream"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      CATALOG_CATALOG__IMPL: org.apache.iceberg.jdbc.JdbcCatalog
+      CATALOG_URI: jdbc:postgresql://postgres:5432/iceberg_catalog
+      CATALOG_JDBC_USER: iceberg
+      CATALOG_JDBC_PASSWORD: ${ICEBERG_DB_PASSWORD:-iceberg}
+      CATALOG_JDBC_STRICT__MODE: "false"
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minio-dev-secret}
+      AWS_REGION: us-east-1
+      JAVA_TOOL_OPTIONS: -Xmx256m
+    ports:
+      - "${ICEBERG_REST_PORT:-8181}:8181"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8181/v1/config >/dev/null"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+    mem_limit: 512m
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- stream (Phase 3)
+  # One Spark driver (local[2], 1.5 GB heap) running every streaming query:
+  # Kafka -> decode -> bronze (append) -> contract gate (DLQ + quarantine) -> silver (MERGE),
+  # and bronze.orders -> windowed real-time metrics.
+  spark:
+    build:
+      context: .
+      dockerfile: stream/Dockerfile
+    image: food-delivery-spark:local
+    profiles: ["stream"]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      iceberg-rest:
+        condition: service_healthy
+    environment: &lake-env
+      CDC_BOOTSTRAP_SERVERS: redpanda:9092
+      CDC_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      LAKE_CATALOG_URI: http://iceberg-rest:8181
+      LAKE_S3_ENDPOINT: http://minio:9000
+      LAKE_S3_ACCESS_KEY: ${MINIO_ROOT_USER:-minio}
+      LAKE_S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minio-dev-secret}
+      LAKE_TRIGGER_SECONDS: ${LAKE_TRIGGER_SECONDS:-20}
+      LAKE_WATERMARK_MINUTES: ${LAKE_WATERMARK_MINUTES:-10}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-delivery}:${POSTGRES_PASSWORD:-delivery}@postgres:5432/${POSTGRES_DB:-delivery}
+    ports:
+      - "${SPARK_UI_PORT:-4040}:4040"  # Spark UI: jobs, Structured Streaming tab
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4040/api/v1/applications', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+    # 1.5 GB heap + JVM overhead (metaspace, direct buffers) + RocksDB state (capped at 128 MB)
+    # + the Python driver process. Observed: about 2.1 GB at steady state.
+    mem_limit: 3g
+    restart: unless-stopped
+
+  # Spark one-off jobs (maintenance, time travel, SQL) while the stream keeps running:
+  # a second, smaller driver.  `docker compose run --rm spark-tools maintain`
+  spark-tools:
+    image: food-delivery-spark:local
+    profiles: ["tools"]
+    environment:
+      <<: *lake-env
+      PYSPARK_SUBMIT_ARGS: --master local[2] --driver-memory 768m pyspark-shell
+    mem_limit: 1536m
+
+  # Lake checks from plain Python (PyIceberg, no JVM): offsets, silver vs Postgres.
+  lake-tools:
+    image: food-delivery-app:local
+    build:
+      context: .
+      dockerfile: simulator/Dockerfile
+    profiles: ["tools"]
+    entrypoint: ["lake"]
+    environment: *lake-env
+    volumes:
+      - ./contracts:/app/contracts:ro
+    mem_limit: 512m
+
   # ---------------------------------------------------------------- observe (Phase 5a)
   # Metrics pipeline: exporters expose /metrics, Prometheus scrapes and stores them (2 days),
   # Grafana draws the dashboard and evaluates the alert rules. Everything is provisioned from
@@ -256,4 +395,5 @@ services:
 volumes:
   pgdata:
   redpanda-data:
+  minio-data:
   prometheus-data:

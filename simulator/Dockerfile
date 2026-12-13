@@ -1,4 +1,5 @@
-# Small image for the app simulator and the CDC tools (`simulator ...`, `cdc ...`).
+# Small image for the app simulator and the CDC and lake tools (`simulator ...`, `cdc ...`,
+# `lake verify`; the Spark commands of `lake` need the Spark image instead).
 FROM python:3.12.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -14,6 +15,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY simulator/src ./simulator/src
 COPY cdc/src ./cdc/src
+COPY stream/src ./stream/src
 RUN pip install .
 
 COPY app_db/migrations ./app_db/migrations

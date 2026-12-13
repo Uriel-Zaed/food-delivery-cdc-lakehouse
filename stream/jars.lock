@@ -1,0 +1,17 @@
+# Jars added to Spark for Phase 3, pinned and checksummed (sha256, verified at build time).
+# Format: <sha256>  <Maven Central path>. Keep versions in step:
+#   Spark 4.1.4 (Scala 2.13, Hadoop 3.4.2) <-> iceberg-spark-runtime-4.1 1.12.0
+#   iceberg-aws-bundle 1.12.0 ships AWS SDK v2 2.54.17 <-> s3-transfer-manager 2.54.17
+#   The bundle has no synchronous HTTP client: S3A and Iceberg's S3FileIO both use the SDK's
+#   apache-client 2.54.17 (Apache HttpClient 4.5 itself already ships with Spark).
+#   spark-sql-kafka 4.1.4 needs kafka-clients 3.9.1 and commons-pool2 2.12.1 (from its pom)
+3123c3798af642dd537230923548e013ef41cc28b6626e5225808cf5670a0f82  org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/1.12.0/iceberg-spark-runtime-4.1_2.13-1.12.0.jar
+dd7e49ffa4ac9b215bed846581991259e3aec9bb2fa08d6cec029c46cd66d957  org/apache/iceberg/iceberg-aws-bundle/1.12.0/iceberg-aws-bundle-1.12.0.jar
+94f9514f64b319aa31c3b2061bf2fb75700f82e14845fda71337a13696855710  org/apache/spark/spark-sql-kafka-0-10_2.13/4.1.4/spark-sql-kafka-0-10_2.13-4.1.4.jar
+b641257bf720279865206a9cd8d69691c8004bc18e653829c6e1aa1d748c6716  org/apache/spark/spark-token-provider-kafka-0-10_2.13/4.1.4/spark-token-provider-kafka-0-10_2.13-4.1.4.jar
+7568b998572d256f0b7bc0afdc1b7a2588b8b08415c62ce314c864a6851ae9d9  org/apache/kafka/kafka-clients/3.9.1/kafka-clients-3.9.1.jar
+5273c8bc8c0dca2211175c0d27efbd7228efae99689aac001a8e1ef8e872e9ef  org/apache/commons/commons-pool2/2.12.1/commons-pool2-2.12.1.jar
+696c36bed6eee622e411b6889d7a849f12332761685c3d2947ec7bd4f756cf8f  org/apache/spark/spark-avro_2.13/4.1.4/spark-avro_2.13-4.1.4.jar
+d2d24e6b715b5656b9d238bf13b6682a07e2004dd36aad74a73aeb854319f4d9  org/apache/hadoop/hadoop-aws/3.4.2/hadoop-aws-3.4.2.jar
+7bef0ea4efd5e0860bab63e08317040951edb51b72a5be734284c28b8324ab87  software/amazon/awssdk/s3-transfer-manager/2.54.17/s3-transfer-manager-2.54.17.jar
+0b00ae3d55c3d1213ca47b5651dc4c2a0080fc9b6192dde3d53c3da6c1811bcb  software/amazon/awssdk/apache-client/2.54.17/apache-client-2.54.17.jar

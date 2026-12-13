@@ -21,6 +21,11 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
+      # Spark unit tests (stream/tests) run PySpark on the runner's Java 17 with two pinned jars.
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/fd-lakehouse/jars
+          key: spark-jars-${{ hashFiles('stream/jars.lock') }}
       - run: pytest -m "not integration and not e2e"
 
   integration:
@@ -71,12 +76,32 @@ jobs:
         run: |
           make observe-up
           timeout 180 bash -c 'until [ "$(curl -s localhost:9090/api/v1/targets | grep -o "\"health\":\"up\"" | wc -l)" -ge 4 ]; do sleep 2; done'
-      - run: pytest -m e2e
+      - run: pytest -m "e2e and not lake"
       - name: Contracts vs Postgres and the live Schema Registry
         run: make contracts-check
       - name: Logs on failure
         if: failure()
         run: docker compose --profile core --profile cdc --profile observe logs --tail 200 connect redpanda postgres prometheus grafana postgres-exporter
+
+  lake-e2e:
+    # Postgres -> Debezium -> Redpanda -> Spark -> Iceberg on MinIO, then reconcile.
+    # Public-repo runners have 4 vCPUs and 16 GB; the stack needs about 4.5 GB. Measured on a
+    # laptop: images ~2 min, stack up ~2 min, tests 1.5 min. Not yet timed on a GitHub runner.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - name: Start CDC, the lake and the Spark stream
+        run: make stream-up
+      - run: pytest -m lake
+      - name: Logs on failure
+        if: failure()
+        run: docker compose --profile '*' logs --tail 300 spark iceberg-rest minio connect
 
   docker:
     runs-on: ubuntu-latest

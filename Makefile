@@ -21,10 +21,10 @@ up: ## Start Postgres and wait until it is healthy
 	docker compose --profile core up -d --wait postgres
 
 down: ## Stop every container (data is kept)
-	$(COMPOSE) --profile observe down
+	$(COMPOSE) --profile lake --profile stream --profile observe down
 
 clean: ## Stop everything and DELETE the data volumes
-	$(COMPOSE) --profile observe down -v --remove-orphans
+	$(COMPOSE) --profile lake --profile stream --profile observe down -v --remove-orphans
 
 ps: ## Show running services
 	$(COMPOSE) ps
@@ -126,8 +126,47 @@ contracts-apply: ## Set Schema Registry compatibility modes from the contracts
 contracts-whatif: ## Ask the registry which schema changes it would accept (DATASET=orders)
 	$(TOOLS) contracts whatif --dataset $(or $(DATASET),orders)
 
+# ---------- streaming lakehouse (Phase 3) ----------
+LAKE_COMPOSE := docker compose --profile core --profile cdc --profile lake --profile stream --profile tools
+SPARK_TOOLS := $(LAKE_COMPOSE) run --rm --no-deps spark-tools
+
+.PHONY: lake-up lake-setup lake-down stream-up stream-logs stream-stop stream-verify lake-maintain lake-time-travel lake-sql
+lake-up: up ## Start MinIO and the Iceberg REST catalog (its state lives in Postgres)
+	$(MAKE) --no-print-directory lake-setup
+	docker compose --profile core --profile lake up -d --build --wait minio iceberg-rest
+	@echo "Lake running. MinIO console: http://localhost:$${MINIO_CONSOLE_PORT:-9001}  |  REST catalog: http://localhost:$${ICEBERG_REST_PORT:-8181}/v1/config"
+
+lake-setup: ## Create the iceberg role and the iceberg_catalog database (idempotent)
+	@docker compose --profile core exec -T -e ICEBERG_PASSWORD="$${ICEBERG_DB_PASSWORD:-iceberg}" postgres \
+		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v ON_ERROR_STOP=1 -v iceberg_password="$$ICEBERG_PASSWORD"' < lake/postgres/setup.sql
+
+stream-up: cdc-up lake-up ## CDC + lake + the Spark streaming app (bronze, silver, DLQ, real-time metrics)
+	docker compose --profile core --profile cdc --profile lake --profile stream up -d --build --wait spark
+	@echo "Spark running. UI: http://localhost:$${SPARK_UI_PORT:-4040}  |  'make stream-logs' to follow, 'make stream-verify' to check"
+
+stream-logs: ## Follow the Spark app's batch and progress logs
+	$(LAKE_COMPOSE) logs -f spark
+
+stream-stop: ## Stop the Spark app (its checkpoints keep its position)
+	$(LAKE_COMPOSE) stop spark
+
+stream-verify: ## Kafka offsets vs bronze, silver vs Postgres (stop the simulator first)
+	$(LAKE_COMPOSE) run --rm --build lake-tools verify
+
+lake-maintain: ## Compact, rewrite delete files, expire snapshots (ONLY=orders EXPIRE_MINUTES=60)
+	$(SPARK_TOOLS) maintain $(if $(ONLY),--only $(ONLY)) $(if $(EXPIRE_MINUTES),--expire-minutes $(EXPIRE_MINUTES))
+
+lake-time-travel: ## A deleted row as it was before its delete (TABLE=orders KEY=123)
+	$(SPARK_TOOLS) time-travel --table $(or $(TABLE),orders) $(if $(KEY),--key $(KEY))
+
+lake-sql: ## Run Spark SQL on the lake: make lake-sql Q="SELECT count(*) FROM silver.orders"
+	$(SPARK_TOOLS) sql "$(Q)"
+
+lake-down: ## Stop Spark, the catalog and MinIO (data is kept)
+	$(LAKE_COMPOSE) stop spark iceberg-rest minio
+
 # ---------- development ----------
-.PHONY: venv lint format test test-unit test-integration test-e2e
+.PHONY: venv lint format test test-unit test-integration test-e2e test-lake
 venv: ## Create the local Python venv (Python 3.11+, picked by .python-version)
 	python3 -m venv .venv && $(PY) -m pip install -q --upgrade pip && $(PY) -m pip install -q -e ".[dev]"
 
@@ -146,7 +185,10 @@ test-integration: up ## Integration tests against the Compose Postgres (in a sep
 	$(PY) -m pytest -m integration
 
 test-e2e: ## End-to-end CDC tests (needs `make cdc-up`)
-	$(PY) -m pytest -m e2e
+	$(PY) -m pytest -m "e2e and not lake"
+
+test-lake: ## End-to-end lake tests: app -> CDC -> Spark -> Iceberg (needs `make stream-up`)
+	$(PY) -m pytest -m lake
 
 test: test-unit test-integration ## All tests
 
