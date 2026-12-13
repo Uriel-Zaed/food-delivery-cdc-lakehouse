@@ -53,6 +53,26 @@ jobs:
           until docker exec ${{ job.services.postgres.id }} pg_isready -U delivery; do sleep 1; done
       - run: pytest -m integration
 
+  e2e:
+    # The whole CDC path: Postgres -> Debezium -> Redpanda + Schema Registry.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - name: Start the CDC stack and register the connector
+        run: make cdc-up
+      - run: pytest -m e2e
+      - name: Contracts vs Postgres and the live Schema Registry
+        run: make contracts-check
+      - name: Logs on failure
+        if: failure()
+        run: docker compose --profile core --profile cdc logs --tail 200 connect redpanda postgres
+
   docker:
     runs-on: ubuntu-latest
     steps:

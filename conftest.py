@@ -1,4 +1,4 @@
-"""Integration fixtures: a throwaway database next to the dev one.
+"""Shared integration fixtures: a throwaway database next to the dev one.
 
 Tests never touch the `delivery` database you demo with. They create `delivery_test`
 from scratch, so every run starts from the same empty state.
