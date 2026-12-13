@@ -1,0 +1,19 @@
+dataset: customers
+version: 1
+owner: accounts-team (Account Service)
+description: >
+  Customer accounts. A GDPR erasure is a hard DELETE: consumers must delete the person
+  everywhere downstream too (silver, and eventually bronze via snapshot expiry).
+table: app.customers
+topic: cdc.app.customers
+primary_key: [customer_id]
+compatibility: FULL_TRANSITIVE
+freshness_minutes: 60
+fields:
+  - {name: customer_id, type: long, required: true}
+  - {name: full_name, type: string, required: true, pii: true}
+  - {name: email, type: string, required: true, pii: true}
+  - {name: phone, type: string, pii: true}
+  - {name: zone_id, type: int, required: true, description: "changes when the customer moves (SCD2)"}
+  - {name: created_at, type: timestamp, required: true}
+  - {name: updated_at, type: timestamp, required: true}

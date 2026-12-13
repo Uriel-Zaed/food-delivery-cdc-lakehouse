@@ -1,0 +1,20 @@
+dataset: courier_locations
+version: 1
+owner: logistics-team (Dispatch Service)
+description: >
+  The latest known position of each courier: one row per courier, overwritten every few
+  seconds while they move. The highest-volume stream; consumers keep the latest per key.
+table: app.courier_locations
+topic: cdc.app.courier_locations
+primary_key: [courier_id]
+compatibility: FULL_TRANSITIVE
+freshness_minutes: 2
+fields:
+  - {name: courier_id, type: long, required: true}
+  - {name: lat, type: double, required: true, pii: true}
+  - {name: lon, type: double, required: true, pii: true}
+  - {name: recorded_at, type: timestamp, required: true, description: "event time of the ping"}
+  - {name: updated_at, type: timestamp, required: true}
+rules:
+  - name: inside_service_area
+    expression: "lat BETWEEN 52.2 AND 52.5 AND lon BETWEEN 4.7 AND 5.1"

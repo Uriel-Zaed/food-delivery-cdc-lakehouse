@@ -1,0 +1,16 @@
+dataset: couriers
+version: 1
+owner: logistics-team (Dispatch Service)
+description: Couriers and their current dispatch status.
+table: app.couriers
+topic: cdc.app.couriers
+primary_key: [courier_id]
+compatibility: FULL_TRANSITIVE
+freshness_minutes: 5
+fields:
+  - {name: courier_id, type: long, required: true}
+  - {name: full_name, type: string, required: true, pii: true}
+  - {name: vehicle_type, type: string, required: true, allowed: [bicycle, scooter, car]}
+  - {name: zone_id, type: int, required: true}
+  - {name: status, type: string, required: true, allowed: [offline, idle, to_pickup, to_dropoff]}
+  - {name: updated_at, type: timestamp, required: true}

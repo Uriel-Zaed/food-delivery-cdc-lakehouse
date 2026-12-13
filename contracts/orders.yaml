@@ -1,0 +1,52 @@
+# Data contract: orders
+# The promise the Orders service makes to everyone who consumes its data.
+# Change it in the same pull request as the migration that changes app.orders.
+dataset: orders
+version: 2  # v2: promo_code (migration 002)
+owner: orders-team (Order Service)
+description: >
+  One row per customer order, updated in place as the order moves through its lifecycle
+  placed -> accepted -> picked_up -> delivered, or -> cancelled at any stage.
+table: app.orders
+topic: cdc.app.orders
+primary_key: [order_id]
+# FULL: consumers may run older code than the producer (FORWARD) and replay older data
+# with newer code (BACKWARD). TRANSITIVE: against every version ever registered, not
+# just the last one, because bronze keeps all history.
+compatibility: FULL_TRANSITIVE
+freshness_minutes: 5
+fields:
+  - {name: order_id, type: long, required: true}
+  - {name: customer_id, type: long, description: "null after the customer deleted their account"}
+  - {name: restaurant_id, type: long, required: true}
+  - {name: courier_id, type: long, description: "set when a courier is assigned"}
+  - name: status
+    type: string
+    required: true
+    allowed: [placed, accepted, picked_up, delivered, cancelled]
+  - {name: subtotal_cents, type: int, required: true}
+  - {name: delivery_fee_cents, type: int, required: true}
+  - {name: tip_cents, type: int, required: true}
+  - {name: promo_code, type: string, description: "added in v2 (nullable, additive)"}
+  - {name: delivery_lat, type: double, required: true, pii: true, description: "customer location"}
+  - {name: delivery_lon, type: double, required: true, pii: true, description: "customer location"}
+  - {name: placed_at, type: timestamp, required: true, description: "event time"}
+  - {name: accepted_at, type: timestamp}
+  - {name: picked_up_at, type: timestamp}
+  - {name: delivered_at, type: timestamp}
+  - {name: cancelled_at, type: timestamp}
+  - name: cancel_reason
+    type: string
+    allowed: [customer_cancelled, restaurant_rejected, restaurant_cancelled, no_courier, delivery_failed]
+  - {name: updated_at, type: timestamp, required: true, description: "system time (DB trigger)"}
+rules:
+  - name: tip_is_reasonable
+    expression: "tip_cents <= 10 * greatest(subtotal_cents, 100)"
+    description: A tip above 10x the order value is almost certainly a bug or fraud.
+  - name: lifecycle_in_order
+    expression: >-
+      (accepted_at IS NULL OR accepted_at >= placed_at)
+      AND (picked_up_at IS NULL OR picked_up_at >= accepted_at)
+      AND (delivered_at IS NULL OR delivered_at >= picked_up_at)
+  - name: delivered_has_courier
+    expression: "status <> 'delivered' OR courier_id IS NOT NULL"

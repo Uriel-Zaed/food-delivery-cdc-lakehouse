@@ -1,0 +1,22 @@
+dataset: menu_items
+version: 1
+owner: catalog-team (Restaurant Service)
+description: >
+  Dishes on restaurant menus. Prices change over time (modelled as SCD2 downstream);
+  dishes can be hard-DELETED when removed from the menu.
+table: app.menu_items
+topic: cdc.app.menu_items
+primary_key: [menu_item_id]
+compatibility: FULL_TRANSITIVE
+freshness_minutes: 15
+fields:
+  - {name: menu_item_id, type: long, required: true}
+  - {name: restaurant_id, type: long, required: true}
+  - {name: name, type: string, required: true}
+  - {name: category, type: string, required: true, allowed: [main, starter, side, dessert, drink]}
+  - {name: price_cents, type: int, required: true}
+  - {name: is_available, type: boolean, required: true}
+  - {name: updated_at, type: timestamp, required: true}
+rules:
+  - name: price_in_range
+    expression: "price_cents BETWEEN 50 AND 20000"

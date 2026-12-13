@@ -1,0 +1,15 @@
+dataset: zones
+version: 1
+owner: logistics-team (Dispatch Service)
+description: Delivery zones (static reference data).
+table: app.zones
+topic: cdc.app.zones
+primary_key: [zone_id]
+compatibility: FULL_TRANSITIVE
+freshness_minutes: 1440
+fields:
+  - {name: zone_id, type: int, required: true}
+  - {name: name, type: string, required: true}
+  - {name: city, type: string, required: true}
+  - {name: center_lat, type: double, required: true}
+  - {name: center_lon, type: double, required: true}

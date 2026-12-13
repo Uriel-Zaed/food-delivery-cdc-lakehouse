@@ -1,0 +1,22 @@
+dataset: restaurants
+version: 1
+owner: catalog-team (Restaurant Service)
+description: Restaurants, whether they accept orders right now, and their rating.
+table: app.restaurants
+topic: cdc.app.restaurants
+primary_key: [restaurant_id]
+compatibility: FULL_TRANSITIVE
+freshness_minutes: 60
+fields:
+  - {name: restaurant_id, type: long, required: true}
+  - {name: name, type: string, required: true}
+  - {name: cuisine, type: string, required: true}
+  - {name: zone_id, type: int, required: true}
+  - {name: lat, type: double, required: true}
+  - {name: lon, type: double, required: true}
+  - {name: rating, type: double, required: true}
+  - {name: is_open, type: boolean, required: true}
+  - {name: updated_at, type: timestamp, required: true}
+rules:
+  - name: rating_in_range
+    expression: "rating BETWEEN 1.0 AND 5.0"

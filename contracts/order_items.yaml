@@ -1,0 +1,24 @@
+dataset: order_items
+version: 1
+owner: orders-team (Order Service)
+description: >
+  Lines of an order. Name and price are copied at order time, so they stay correct after the
+  menu changes. Lines can be DELETED while the order is still 'placed' (cart edits).
+table: app.order_items
+topic: cdc.app.order_items
+primary_key: [order_item_id]
+compatibility: FULL_TRANSITIVE
+freshness_minutes: 5
+fields:
+  - {name: order_item_id, type: long, required: true}
+  - {name: order_id, type: long, required: true}
+  - {name: menu_item_id, type: long, description: "null if the dish was later removed from the menu"}
+  - {name: item_name, type: string, required: true}
+  - {name: quantity, type: int, required: true}
+  - {name: unit_price_cents, type: int, required: true}
+  - {name: updated_at, type: timestamp, required: true}
+rules:
+  - name: positive_quantity
+    expression: "quantity > 0"
+  - name: price_in_range
+    expression: "unit_price_cents BETWEEN 50 AND 20000"
