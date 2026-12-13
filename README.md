@@ -74,17 +74,19 @@ make stop-sim    # stop the simulator (data is kept)
 Want a lot of data quickly? `make simulate-fast` runs 5 simulated hours in 5 real minutes.
 Fast runs write event times in the future, so run `make clean seed` before a live demo.
 
-What `make stats` shows (abridged, after a fast run):
+What `make stats` shows after `make simulate-fast` (a real run: 36,668 events, 0 errors):
 ```
     table_name     | live_rows | inserts | updates | deletes
 -------------------+-----------+---------+---------+---------
- courier_locations |       112 |     112 |    5409 |       0
- customers         |      2021 |    2022 |      10 |       2
- orders            |       281 |     281 |     600 |       0
- order_items       |       554 |     572 |       1 |      18
- menu_items        |       475 |     480 |      34 |       5
+ courier_locations |       150 |     150 |   31942 |       0
+ orders            |       829 |     827 |    3009 |       0
+ couriers          |       150 |     150 |    2393 |       0
+ customers         |      2081 |    2103 |      47 |      22
+ order_items       |      1625 |    1673 |      22 |      50
+ menu_items        |       480 |     491 |     164 |      11
 ```
-Updates outnumber inserts, and deletes are real. That is exactly the change stream that a
+Updates outnumber inserts, and deletes are real. Some updates come from no app code at all:
+deleting a customer or a dish runs `ON DELETE SET NULL` on their orders and order lines. That is exactly the change stream that a
 nightly `SELECT ... WHERE updated_at > ...` extract would get wrong, and CDC gets right.
 
 Useful targets: `make help`, `make psql`, `make logs`, `make down`, `make clean` (deletes data).

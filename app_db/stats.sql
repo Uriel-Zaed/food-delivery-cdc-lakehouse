@@ -18,10 +18,11 @@ FROM pg_stat_user_tables
 WHERE schemaname = 'app'
 ORDER BY n_tup_ins + n_tup_upd + n_tup_del DESC;
 
-\echo '== Last 5 minutes =='
-SELECT count(*) FILTER (WHERE placed_at    > now() - interval '5 minutes') AS placed,
-       count(*) FILTER (WHERE delivered_at > now() - interval '5 minutes') AS delivered,
-       count(*) FILTER (WHERE cancelled_at > now() - interval '5 minutes') AS cancelled,
+\echo '== Last 30 simulated minutes (event time, up to the newest order) =='
+WITH ref AS (SELECT max(placed_at) - interval '30 minutes' AS since FROM app.orders)
+SELECT count(*) FILTER (WHERE placed_at    > ref.since) AS placed,
+       count(*) FILTER (WHERE delivered_at > ref.since) AS delivered,
+       count(*) FILTER (WHERE cancelled_at > ref.since) AS cancelled,
        round(avg(extract(epoch FROM delivered_at - placed_at) / 60)
-             FILTER (WHERE delivered_at > now() - interval '5 minutes'), 1) AS avg_delivery_min
-FROM app.orders;
+             FILTER (WHERE delivered_at > ref.since), 1) AS avg_delivery_min
+FROM app.orders, ref;
