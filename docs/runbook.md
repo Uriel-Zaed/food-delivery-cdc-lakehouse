@@ -6,7 +6,10 @@ Symptoms → cause → fix. Each phase adds the incidents its components can cau
 
 ### `make up` fails with "port is already allocated"
 Something else (often a local Postgres) uses port 5432.
-**Fix:** set `PG_HOST_PORT=5433` in `.env` (copy `.env.example`), then `make up`.
+**Fix:** set `POSTGRES_PORT=5433` in `.env` (copy `.env.example`), then `make up`. Every host port
+has such a variable (`CONSOLE_PORT`, `CONNECT_PORT`, `KAFKA_PORT`, `SCHEMA_REGISTRY_PORT`,
+`REDPANDA_ADMIN_PORT`, `GRAFANA_PORT`, `PROMETHEUS_PORT`), so a second copy of the stack can run
+next to the first under another `COMPOSE_PROJECT_NAME`.
 For integration tests also export `DATABASE_URL=postgresql://delivery:delivery@localhost:5433/delivery`.
 
 ### Simulator logs "data from a faster run reaches ..., so the clock starts there"

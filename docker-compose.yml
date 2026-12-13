@@ -36,7 +36,7 @@ services:
       - -c
       - shared_buffers=128MB
     ports:
-      - "${PG_HOST_PORT:-5432}:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -73,14 +73,14 @@ services:
       - --smp=1
       - --memory=768M
       - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
-      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:${KAFKA_PORT:-19092}
       - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
       - --rpc-addr=redpanda:33145
       - --advertise-rpc-addr=redpanda:33145
     ports:
-      - "19092:19092" # Kafka API (from the host)
-      - "18081:18081" # Schema Registry (from the host)
-      - "19644:9644"  # Admin API and Prometheus metrics
+      - "${KAFKA_PORT:-19092}:19092" # Kafka API (from the host)
+      - "${SCHEMA_REGISTRY_PORT:-18081}:18081" # Schema Registry (from the host)
+      - "${REDPANDA_ADMIN_PORT:-19644}:9644" # Admin API and Prometheus metrics
     volumes:
       - redpanda-data:/var/lib/redpanda/data
     healthcheck:
@@ -122,7 +122,7 @@ services:
       # Commit source offsets (and so confirm LSNs to Postgres) every 5 s instead of 60 s.
       OFFSET_FLUSH_INTERVAL_MS: 5000
     ports:
-      - "8083:8083" # Kafka Connect REST API
+      - "${CONNECT_PORT:-8083}:8083" # Kafka Connect REST API
     healthcheck:
       test: ["CMD-SHELL", "curl -fs http://localhost:8083/connector-plugins >/dev/null"]
       interval: 5s
@@ -157,7 +157,7 @@ services:
             - name: local
               url: http://connect:8083
     ports:
-      - "8080:8080" # web UI: topics, messages (Avro decoded), schemas, connectors
+      - "${CONSOLE_PORT:-8080}:8080" # web UI: topics, messages (Avro decoded), schemas, connectors
     mem_limit: 256m
     restart: unless-stopped
 
