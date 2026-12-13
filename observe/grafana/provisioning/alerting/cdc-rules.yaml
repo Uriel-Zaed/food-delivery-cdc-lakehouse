@@ -1,0 +1,291 @@
+# Grafana alert rules, provisioned from code (ADR 0017).
+#
+# Each rule: A = an instant PromQL query, C = a threshold on A. `for` = how long C must hold
+# before Pending turns into Firing (filters blips). severity=page: wake someone up (the source
+# database or the whole pipeline is at risk). severity=ticket: look at it in working hours.
+# runbook_url points at the matching section of docs/runbook.md.
+#
+# Annotations are Go templates: $labels are the alert's labels, $values.A.Value the query result.
+#
+# Extension points (later phases add rules to this group or a new group in this folder):
+#   Phase 3  - Spark streaming: batch duration > trigger interval, Kafka source lag growing.
+#   Phase 5b - freshness: now() - last Iceberg commit per table > SLA.
+apiVersion: 1
+groups:
+- orgId: 1
+  name: cdc-pipeline
+  folder: CDC
+  interval: 20s
+  rules:
+  - uid: cdc-retained-wal-high
+    title: CDC retained WAL high
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        expr: max by (slot_name) (cdc_slot_retained_wal_bytes)
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: prometheus
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 262144
+    noDataState: OK
+    execErrState: Error
+    for: 1m
+    labels:
+      severity: page
+      layer: source
+      team: data-platform
+    annotations:
+      summary: Replication slot {{ $labels.slot_name }} holds {{ humanize1024 $values.A.Value }}B of WAL
+      description: 'Postgres must keep every WAL segment the slot has not confirmed. If this keeps growing the database
+        disk fills up and the APP goes down. Usual cause: the connector is paused, FAILED or down. Threshold 256
+        KiB fits demo traffic (healthy peak ~90 KiB); in production use a share of free disk (e.g. 10%).'
+      runbook_url: https://github.com/Uriel-Zaed/food-delivery-cdc-lakehouse/blob/main/docs/runbook.md#alert-cdc-retained-wal-high
+    isPaused: false
+  - uid: cdc-slot-inactive
+    title: CDC replication slot inactive
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        expr: max by (slot_name) (cdc_slot_active)
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: prometheus
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: lt
+            params:
+            - 1
+    noDataState: Alerting
+    execErrState: Error
+    for: 2m
+    labels:
+      severity: ticket
+      layer: source
+      team: data-platform
+    annotations:
+      summary: Nobody is streaming from replication slot {{ $labels.slot_name }}
+      description: 'No client (Debezium) is connected to the slot, so it is not advancing and WAL is piling up.
+        No data also counts as inactive: the slot may have been dropped.'
+      runbook_url: https://github.com/Uriel-Zaed/food-delivery-cdc-lakehouse/blob/main/docs/runbook.md#alert-cdc-replication-slot-inactive
+    isPaused: false
+  - uid: cdc-connector-not-running
+    title: CDC connector or task not RUNNING
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        expr: 'absent(kafka_connect_connector_status{connector="postgres-app", status="running"})
+
+          or absent(kafka_connect_connector_task_status{connector="postgres-app", status="running"})'
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: prometheus
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 0
+    noDataState: OK
+    execErrState: Error
+    for: 1m
+    labels:
+      severity: ticket
+      layer: capture
+      team: data-platform
+    annotations:
+      summary: Debezium connector postgres-app (or its task) is not RUNNING
+      description: Fires when the connector or its task is PAUSED, FAILED, UNASSIGNED or deleted, and when Kafka
+        Connect itself is down (its metrics disappear). Check `make cdc-status`.
+      runbook_url: https://github.com/Uriel-Zaed/food-delivery-cdc-lakehouse/blob/main/docs/runbook.md#alert-cdc-connector-or-task-not-running
+    isPaused: false
+  - uid: cdc-capture-lag-high
+    title: CDC capture lag high
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        expr: max by (server) (debezium_metrics_millisecondsbehindsource{context="streaming"}) / 1000
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: prometheus
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 30
+    noDataState: OK
+    execErrState: Error
+    for: 2m
+    labels:
+      severity: ticket
+      layer: capture
+      team: data-platform
+    annotations:
+      summary: Debezium is {{ $values.A.Value | printf "%.0f" }} s behind Postgres
+      description: 'MilliSecondsBehindSource: time between a commit in Postgres and Debezium processing it. Normal
+        here is well under 1 s. Sustained lag means Debezium or Redpanda cannot keep up.'
+      runbook_url: https://github.com/Uriel-Zaed/food-delivery-cdc-lakehouse/blob/main/docs/runbook.md#alert-cdc-capture-lag-high
+    isPaused: false
+  - uid: cdc-heartbeat-stale
+    title: CDC heartbeat stale
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        expr: sum(increase(redpanda_kafka_records_produced_total{redpanda_topic="cdc.cdc.heartbeat"}[2m]))
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: prometheus
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: lt
+            params:
+            - 1
+    noDataState: Alerting
+    execErrState: Error
+    for: 1m
+    labels:
+      severity: page
+      layer: transport
+      team: data-platform
+    annotations:
+      summary: No Debezium heartbeat has reached Redpanda for 2 minutes
+      description: 'Debezium updates cdc.heartbeat every 10 s and that change travels the whole path: WAL, slot,
+        Debezium, Kafka Connect, topic cdc.cdc.heartbeat. None arriving means changes are not flowing, whatever
+        the cause. Measured at the broker on purpose: while the connector is paused, the row in Postgres keeps being
+        updated but nothing is delivered.'
+      runbook_url: https://github.com/Uriel-Zaed/food-delivery-cdc-lakehouse/blob/main/docs/runbook.md#alert-cdc-heartbeat-stale
+    isPaused: false
+  - uid: kafka-consumer-lag-growing
+    title: Kafka consumer lag growing
+    condition: C
+    data:
+    - refId: A
+      relativeTimeRange:
+        from: 600
+        to: 0
+      datasourceUid: prometheus
+      model:
+        refId: A
+        expr: '(sum by (redpanda_group) (redpanda_kafka_consumer_group_lag_sum) > 100)
+
+          and (delta(sum by (redpanda_group) (redpanda_kafka_consumer_group_lag_sum)[10m:1m]) > 0)'
+        instant: true
+        range: false
+        datasource:
+          type: prometheus
+          uid: prometheus
+    - refId: C
+      datasourceUid: __expr__
+      model:
+        refId: C
+        type: threshold
+        expression: A
+        datasource:
+          type: __expr__
+          uid: __expr__
+        conditions:
+        - evaluator:
+            type: gt
+            params:
+            - 0
+    noDataState: OK
+    execErrState: Error
+    for: 5m
+    labels:
+      severity: ticket
+      layer: transport
+      team: data-platform
+    annotations:
+      summary: Consumer group {{ $labels.redpanda_group }} is {{ $values.A.Value | printf "%.0f" }} messages behind,
+        and falling further behind
+      description: 'A consumer of the CDC topics (Phase 3: Spark) is not keeping up or has stopped. Lag above 100
+        messages that is still higher than 10 minutes ago. Topics keep 24 h: lag older than that is data loss.'
+      runbook_url: https://github.com/Uriel-Zaed/food-delivery-cdc-lakehouse/blob/main/docs/runbook.md#alert-kafka-consumer-lag-growing
+    isPaused: false
