@@ -233,7 +233,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 40
-    mem_limit: 384m # Grafana 13 settles at ~250 MB; 256m kept it under constant reclaim
+    mem_limit: 512m # Grafana 13: ~250 MB at start, ~300 MB after 30 min; 256m/384m meant constant reclaim
     restart: unless-stopped
 
   postgres-exporter:
