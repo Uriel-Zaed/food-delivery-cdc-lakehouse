@@ -1,9 +1,13 @@
 # Everything you need to run the project. `make help` lists the targets.
 SHELL := /bin/bash
-COMPOSE := docker compose --profile core --profile sim
+# Optional local overrides (.env), also visible to the commands below.
+-include .env
+export
+COMPOSE := docker compose --profile core --profile sim --profile cdc --profile tools
 PY := .venv/bin/python
 PSQL := docker compose --profile core exec -T postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v ON_ERROR_STOP=1'
 SIM := $(COMPOSE) run --rm --build simulator
+TOOLS := $(COMPOSE) run --rm cdc-tools
 
 .DEFAULT_GOAL := help
 
@@ -33,8 +37,8 @@ psql: ## Open a psql shell on the app database
 
 # ---------- app database ----------
 .PHONY: migrate seed stats
-migrate: up ## Apply database migrations (safe to run again)
-	$(SIM) migrate
+migrate: up ## Apply database migrations (safe to run again; MIGRATE_TARGET=001 stops early)
+	$(SIM) migrate $(if $(MIGRATE_TARGET),--target $(MIGRATE_TARGET))
 
 seed: migrate ## Load reference data: zones, restaurants, menus, couriers, customers
 	$(SIM) seed
@@ -54,9 +58,56 @@ simulate-fast: seed ## Run 5 real minutes at 60x speed (5 simulated hours) in th
 stop-sim: ## Stop the background simulator
 	$(COMPOSE) stop simulator
 
+# ---------- change data capture (Phase 2) ----------
+.PHONY: cdc-up cdc-setup cdc-register cdc-status cdc-tail cdc-verify cdc-slot cdc-pause cdc-resume cdc-down
+cdc-up: seed ## Start Redpanda, Debezium and Console, set up Postgres, apply contracts, register the connector
+	docker compose --profile core --profile cdc up -d --build --wait postgres redpanda connect console
+	$(MAKE) --no-print-directory cdc-setup contracts-apply cdc-register
+	@echo "CDC running. Console: http://localhost:8080  |  'make cdc-tail' to watch changes"
+
+cdc-setup: ## Create the debezium role, publication and heartbeat table (idempotent)
+	@docker compose --profile core exec -T -e DBZ_PASSWORD="$${DEBEZIUM_DB_PASSWORD:-debezium}" postgres \
+		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v ON_ERROR_STOP=1 -v dbz_password="$$DBZ_PASSWORD"' < cdc/postgres/setup.sql
+
+cdc-register: ## Create or update the Debezium connector from cdc/connectors/postgres-app.json
+	$(TOOLS) register
+
+cdc-status: ## Connector and task state
+	$(TOOLS) status
+
+cdc-tail: ## Watch change events live (TABLES="orders customers" to filter)
+	$(TOOLS) tail $(TABLES)
+
+cdc-verify: ## Replay every topic and compare with Postgres (stop the simulator first)
+	$(TOOLS) verify
+
+cdc-slot: ## How much WAL the replication slot is holding back
+	@$(PSQL) < cdc/postgres/slot.sql
+
+cdc-pause: ## Pause the connector (failure drill: watch `make cdc-slot` grow)
+	$(TOOLS) pause
+
+cdc-resume: ## Resume the connector from its last committed position
+	$(TOOLS) resume
+
+cdc-down: ## Stop the CDC services (Postgres keeps running)
+	docker compose --profile cdc stop redpanda connect console
+
+# ---------- data contracts ----------
+.PHONY: contracts-check contracts-apply contracts-whatif
+contracts-check: ## Check Postgres and the Schema Registry against every contract
+	$(TOOLS) contracts check-source
+	$(TOOLS) contracts check-registry
+
+contracts-apply: ## Set Schema Registry compatibility modes from the contracts
+	$(TOOLS) contracts apply
+
+contracts-whatif: ## Ask the registry which schema changes it would accept (DATASET=orders)
+	$(TOOLS) contracts whatif --dataset $(or $(DATASET),orders)
+
 # ---------- development ----------
-.PHONY: venv lint format test test-unit test-integration
-venv: ## Create the local Python venv (Python 3.12, picked by .python-version)
+.PHONY: venv lint format test test-unit test-integration test-e2e
+venv: ## Create the local Python venv (Python 3.11+, picked by .python-version)
 	python3 -m venv .venv && $(PY) -m pip install -q --upgrade pip && $(PY) -m pip install -q -e ".[dev]"
 
 lint: ## Lint and format-check Python code
@@ -68,9 +119,12 @@ format: ## Auto-fix lint issues and format code
 	$(PY) -m ruff format .
 
 test-unit: ## Unit tests (no database needed)
-	$(PY) -m pytest -m "not integration"
+	$(PY) -m pytest -m "not integration and not e2e"
 
 test-integration: up ## Integration tests against the Compose Postgres (in a separate test database)
 	$(PY) -m pytest -m integration
+
+test-e2e: ## End-to-end CDC tests (needs `make cdc-up`)
+	$(PY) -m pytest -m e2e
 
 test: test-unit test-integration ## All tests

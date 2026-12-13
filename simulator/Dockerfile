@@ -1,4 +1,4 @@
-# Small image for the simulator: the app that writes to Postgres.
+# Small image for the app simulator and the CDC tools (`simulator ...`, `cdc ...`).
 FROM python:3.12.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -13,9 +13,12 @@ WORKDIR /app
 # Dependencies first, so code changes don't reinstall them (Docker layer caching).
 COPY pyproject.toml README.md ./
 COPY simulator/src ./simulator/src
+COPY cdc/src ./cdc/src
 RUN pip install .
 
 COPY app_db/migrations ./app_db/migrations
+COPY contracts ./contracts
+COPY cdc/connectors ./cdc/connectors
 
 # Never run as root inside the container.
 RUN useradd --create-home --uid 10001 app
