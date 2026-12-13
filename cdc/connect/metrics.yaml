@@ -1,0 +1,69 @@
+# Prometheus JMX exporter rules for Kafka Connect + Debezium (served on :9404/metrics).
+#
+# Kafka Connect and Debezium publish metrics as JMX MBeans. The exporter turns each MBean
+# attribute into a Prometheus series; these rules pick the ones worth storing and give them
+# stable names. Rules are tried in order and the first match wins; MBeans that match nothing
+# are dropped (JVM metrics, jvm_*, are always exported). See ADR 0016.
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+includeObjectNames: ["kafka.connect:*", "debezium.postgres:*"]
+
+rules:
+  # ---- Connector and task state ------------------------------------------------------------
+  # `status` is a string (running, paused, failed, unassigned, restarting). Prometheus stores
+  # numbers only, so it becomes a series with value 1 and the state as a label:
+  #   kafka_connect_connector_status{connector="postgres-app", status="running"} 1
+  - pattern: 'kafka.connect<type=connector-metrics, connector=([^,>]+)><>status: ([a-z-]+)'
+    name: kafka_connect_connector_status
+    value: 1
+    type: GAUGE
+    labels: {connector: "$1", status: "$2"}
+  - pattern: 'kafka.connect<type=connector-task-metrics, connector=([^,>]+), task=([^,>]+)><>status: ([a-z-]+)'
+    name: kafka_connect_connector_task_status
+    value: 1
+    type: GAUGE
+    labels: {connector: "$1", task: "$2", status: "$3"}
+
+  # ---- Per-task numbers: offset commits, batch sizes ---------------------------------------
+  - pattern: 'kafka.connect<type=connector-task-metrics, connector=([^,>]+), task=([^,>]+)><>([a-z-]+)'
+    name: kafka_connect_task_$3
+    type: GAUGE
+    labels: {connector: "$1", task: "$2"}
+
+  # ---- Source task throughput: records polled from Debezium and written to Kafka -----------
+  - pattern: 'kafka.connect<type=source-task-metrics, connector=([^,>]+), task=([^,>]+)><>(source-record-(?:poll|write)-total)'
+    name: kafka_connect_source_task_$3
+    type: COUNTER
+    labels: {connector: "$1", task: "$2"}
+  - pattern: 'kafka.connect<type=source-task-metrics, connector=([^,>]+), task=([^,>]+)><>([a-z-]+)'
+    name: kafka_connect_source_task_$3
+    type: GAUGE
+    labels: {connector: "$1", task: "$2"}
+
+  # ---- Errors (records that failed conversion or a transform) -------------------------------
+  - pattern: 'kafka.connect<type=task-error-metrics, connector=([^,>]+), task=([^,>]+)><>([a-z-]+)'
+    name: kafka_connect_task_error_$3
+    type: GAUGE
+    labels: {connector: "$1", task: "$2"}
+
+  # ---- Worker: how many connectors/tasks, start-up failures, rebalances ---------------------
+  - pattern: 'kafka.connect<type=connect-worker-metrics, connector=([^,>]+)><>([a-z-]+)'
+    name: kafka_connect_worker_connector_$2
+    type: GAUGE
+    labels: {connector: "$1"}
+  - pattern: 'kafka.connect<type=connect-worker-metrics><>([a-z-]+)'
+    name: kafka_connect_worker_$1
+    type: GAUGE
+  - pattern: 'kafka.connect<type=connect-worker-rebalance-metrics><>([a-z-]+)'
+    name: kafka_connect_worker_rebalance_$1
+    type: GAUGE
+
+  # ---- Debezium: the source-side view ------------------------------------------------------
+  # context="streaming" is the live WAL stream, context="snapshot" the initial table copy.
+  # Key ones: MilliSecondsBehindSource (capture lag: commit in Postgres -> seen by Debezium),
+  # Connected (replication connection up), TotalNumberOfEventsSeen, QueueRemainingCapacity.
+  # Map-valued attributes (RowsScanned per table) don't match and are dropped.
+  - pattern: 'debezium.([^:<]+)<type=connector-metrics, context=([^,>]+), server=([^,>]+)><>([A-Za-z]+)'
+    name: debezium_metrics_$4
+    type: GAUGE
+    labels: {plugin: "$1", context: "$2", server: "$3"}
