@@ -21,7 +21,7 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
-      - run: pytest -m "not integration"
+      - run: pytest -m "not integration and not e2e"
 
   integration:
     runs-on: ubuntu-latest
