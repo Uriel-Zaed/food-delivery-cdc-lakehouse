@@ -1,0 +1,63 @@
+# One Compose file, split into profiles so the laptop only runs what the current phase needs.
+#   core  - the app database (Postgres)
+#   sim   - the order simulator (the "app" writing to Postgres)
+# Later phases add: cdc, lake, stream, query, orchestrate, observe.
+name: food-delivery
+
+x-sim-env: &sim-env
+  DATABASE_URL: postgresql://${POSTGRES_USER:-delivery}:${POSTGRES_PASSWORD:-delivery}@postgres:5432/${POSTGRES_DB:-delivery}
+  SIM_SEED: ${SIM_SEED:-42}
+  SIM_SPEED: ${SIM_SPEED:-1}
+  SIM_ORDERS_PER_MINUTE_PEAK: ${SIM_ORDERS_PER_MINUTE_PEAK:-4}
+  SIM_LATE_SYNC_PCT: ${SIM_LATE_SYNC_PCT:-0.0}
+  SIM_POISON_PCT: ${SIM_POISON_PCT:-0.0}
+  SIM_BURST_MULTIPLIER: ${SIM_BURST_MULTIPLIER:-1.0}
+
+services:
+  postgres:
+    image: postgres:17.12-alpine
+    profiles: ["core"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-delivery}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-delivery}
+      POSTGRES_DB: ${POSTGRES_DB:-delivery}
+    # wal_level=logical is set from day 1 so Debezium (Phase 2) can read the WAL
+    # without a restart. The slot/sender limits leave room for the CDC connector.
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=4
+      - -c
+      - max_wal_senders=4
+      - -c
+      - shared_buffers=128MB
+    ports:
+      - "${PG_HOST_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    mem_limit: 512m
+    restart: unless-stopped
+
+  simulator:
+    build:
+      context: .
+      dockerfile: simulator/Dockerfile
+    image: food-delivery-simulator:local
+    profiles: ["sim"]
+    environment: *sim-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["run"]
+    mem_limit: 256m
+    restart: unless-stopped
+
+volumes:
+  pgdata:
