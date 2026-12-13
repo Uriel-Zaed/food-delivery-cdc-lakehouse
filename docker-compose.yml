@@ -1,7 +1,9 @@
 # One Compose file, split into profiles so the laptop only runs what the current phase needs.
 #   core  - the app database (Postgres)
 #   sim   - the order simulator (the "app" writing to Postgres)
-# Later phases add: cdc, lake, stream, query, orchestrate, observe.
+#   cdc   - change data capture: Redpanda (+ Schema Registry), Kafka Connect/Debezium, Console
+#   tools - one-off commands (cdc tail/verify, contracts), run with `docker compose run`
+# Later phases add: lake, stream, query, orchestrate, observe.
 name: food-delivery
 
 x-sim-env: &sim-env
@@ -16,7 +18,7 @@ x-sim-env: &sim-env
 services:
   postgres:
     image: postgres:17.12-alpine
-    profiles: ["core"]
+    profiles: ["core", "cdc"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-delivery}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-delivery}
@@ -49,7 +51,7 @@ services:
     build:
       context: .
       dockerfile: simulator/Dockerfile
-    image: food-delivery-simulator:local
+    image: food-delivery-app:local
     profiles: ["sim"]
     environment: *sim-env
     depends_on:
@@ -59,5 +61,124 @@ services:
     mem_limit: 256m
     restart: unless-stopped
 
+  # ---------------------------------------------------------------- cdc
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.3.2
+    profiles: ["cdc"]
+    # dev-container mode: single node, relaxed fsync, auto topic creation. Never for production.
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=768M
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+    ports:
+      - "19092:19092" # Kafka API (from the host)
+      - "18081:18081" # Schema Registry (from the host)
+      - "19644:9644"  # Admin API and Prometheus metrics
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+    mem_limit: 1g
+    restart: unless-stopped
+
+  connect:
+    build:
+      context: cdc/connect
+    image: food-delivery-connect:local
+    profiles: ["cdc"]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: redpanda:9092
+      GROUP_ID: delivery-connect
+      # Connect stores its own state in Kafka topics: connector configs, source offsets
+      # (here: the last Postgres LSN processed) and statuses. That is what makes restarts safe.
+      CONFIG_STORAGE_TOPIC: _connect_configs
+      OFFSET_STORAGE_TOPIC: _connect_offsets
+      STATUS_STORAGE_TOPIC: _connect_statuses
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1
+      # Secrets stay out of the connector config (which anyone can read over REST):
+      # the config says ${env:DEBEZIUM_DB_PASSWORD} and Connect resolves it at runtime.
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      DEBEZIUM_DB_PASSWORD: ${DEBEZIUM_DB_PASSWORD:-debezium}
+      POSTGRES_DB: ${POSTGRES_DB:-delivery}
+      HEAP_OPTS: -Xms256m -Xmx640m
+      # Commit source offsets (and so confirm LSNs to Postgres) every 5 s instead of 60 s.
+      OFFSET_FLUSH_INTERVAL_MS: 5000
+    ports:
+      - "8083:8083" # Kafka Connect REST API
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8083/connector-plugins >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+    mem_limit: 1g
+    restart: unless-stopped
+
+  console:
+    image: docker.redpanda.com/redpandadata/console:v3.15.0
+    profiles: ["cdc"]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command: -c 'echo "$$CONSOLE_CONFIG_FILE" > /tmp/config.yml && /app/console'
+    environment:
+      CONFIG_FILEPATH: /tmp/config.yml
+      CONSOLE_CONFIG_FILE: |
+        kafka:
+          brokers: ["redpanda:9092"]
+        schemaRegistry:
+          enabled: true
+          urls: ["http://redpanda:8081"]
+        redpanda:
+          adminApi:
+            enabled: true
+            urls: ["http://redpanda:9644"]
+        kafkaConnect:
+          enabled: true
+          clusters:
+            - name: local
+              url: http://connect:8083
+    ports:
+      - "8080:8080" # web UI: topics, messages (Avro decoded), schemas, connectors
+    mem_limit: 256m
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- tools
+  cdc-tools:
+    image: food-delivery-app:local
+    build:
+      context: .
+      dockerfile: simulator/Dockerfile
+    profiles: ["tools"]
+    entrypoint: ["cdc"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-delivery}:${POSTGRES_PASSWORD:-delivery}@postgres:5432/${POSTGRES_DB:-delivery}
+      CDC_BOOTSTRAP_SERVERS: redpanda:9092
+      CDC_SCHEMA_REGISTRY_URL: http://redpanda:8081
+      CDC_CONNECT_URL: http://connect:8083
+    volumes:
+      - ./contracts:/app/contracts:ro
+      - ./cdc/connectors:/app/cdc/connectors:ro
+    mem_limit: 256m
+
 volumes:
   pgdata:
+  redpanda-data:
