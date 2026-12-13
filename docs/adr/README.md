@@ -12,3 +12,8 @@
 | [0007](0007-compose-profiles-for-laptop-limits.md) | Docker Compose profiles to fit a 16 GB laptop |
 | [0008](0008-data-contracts-and-full-transitive-compatibility.md) | Data contracts in git, enforced by CI and the Schema Registry |
 | [0009](0009-avro-with-confluent-converter.md) | Avro with Confluent's converter for CDC events |
+| [0010](0010-local-lake-minio-and-rest-catalog-on-postgres.md) | MinIO for lake storage, the Iceberg REST catalog with its state in Postgres |
+| [0011](0011-decode-per-writer-schema-bronze-as-json.md) | Decode each event with its writer schema; bronze keeps the envelope as JSON text |
+| [0012](0012-contract-gate-dlq-and-quarantine.md) | Contract gate in the stream: DLQ topics plus a quarantine table |
+| [0013](0013-silver-merge-idempotency-and-merge-on-read.md) | Silver by MERGE INTO: idempotent by LSN, merge-on-read |
+| [0014](0014-real-time-metrics-event-time-and-maintenance.md) | Real-time metrics in event time, late data counted; scheduled maintenance |
