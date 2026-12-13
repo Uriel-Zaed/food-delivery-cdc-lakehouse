@@ -7,9 +7,10 @@ A simulated production app writes real **inserts, updates and deletes** to Postg
 behind it captures every change (CDC), streams it into **Apache Iceberg**, models it with **dbt**,
 and orchestrates, tests and monitors the whole thing.
 
-> **Status: Phase 2 of 6 complete.** Every row change in the app database is captured by
-> Debezium, published to Redpanda as Avro, and governed by data contracts and Schema Registry
-> compatibility rules. See the [roadmap](#roadmap). Every phase ends with a working demo.
+> **Status: Phase 2 of 6 complete, Phase 5 partly done.** Every row change in the app database
+> is captured by Debezium, published to Redpanda as Avro, and governed by data contracts and Schema
+> Registry compatibility rules. The CDC path is monitored by Prometheus and Grafana, with alerts
+> proven by failure drills. See the [roadmap](#roadmap). Every phase ends with a working demo.
 
 ## Why this project
 Most portfolio pipelines read append-only events. Real source systems **update and delete** rows.
@@ -24,7 +25,7 @@ project is built around that reality:
 | Open table format: MERGE, compaction, time travel | Apache Iceberg on MinIO / S3 (Phase 3) |
 | Modeling: star schema, SCD2 built from CDC history | dbt on Trino (Phase 4) |
 | Orchestration with data-quality checks and freshness SLAs | Dagster (Phase 4) |
-| Observability | Prometheus + Grafana: CDC lag, consumer lag, freshness (Phase 5) |
+| Observability: metrics, dashboards and alerts as code | Prometheus + Grafana: retained WAL, CDC lag, consumer lag (Phase 5a) ✅, freshness (Phase 5b) |
 | Infrastructure as code and cost control | Terraform → S3 + Glue + Athena (Phase 6) |
 
 ## Architecture
@@ -42,12 +43,12 @@ flowchart LR
     TRINO -.-> DBT[dbt: gold star schema, SCD2]
     DAG[Dagster] -.-> DBT
     TRINO -.-> ST[Streamlit]
-    PROM[Prometheus + Grafana] -.-> RP
+    PROM[Prometheus + Grafana<br/>alerts] -->|scrape| PG & DBZ & RP
 
     classDef done fill:#d4f4dd,stroke:#2d7a3e,color:#000
     classDef planned fill:#f4f4f4,stroke:#999,stroke-dasharray: 4 4,color:#555
-    class SIM,PG,DBZ,RP,CON done
-    class SPARK,DLQ,ICE,TRINO,DBT,DAG,ST,PROM planned
+    class SIM,PG,DBZ,RP,CON,PROM done
+    class SPARK,DLQ,ICE,TRINO,DBT,DAG,ST planned
 ```
 Solid green: built. Dashed grey: planned. Details: [docs/architecture.md](docs/architecture.md).
 
@@ -58,7 +59,7 @@ Solid green: built. Dashed grey: planned. Details: [docs/architecture.md](docs/a
 | 2 | Debezium + Redpanda + Schema Registry, data contracts, schema evolution, failure drills | ✅ Done |
 | 3 | Spark Structured Streaming → Iceberg bronze/silver, deletes, late data, DLQ | ⏳ Next |
 | 4 | dbt on Trino (star schema, SCD2, tests), Dagster assets and checks | ⏳ |
-| 5 | Streamlit dashboard, Prometheus/Grafana monitoring and alerts | ⏳ |
+| 5 | Streamlit dashboard, Prometheus/Grafana monitoring and alerts | 🟡 5a done: CDC monitoring and alerts. 5b (Spark and freshness metrics, Streamlit) after Phase 3 |
 | 6 | Terraform on AWS (S3, Glue, Athena), scaling design doc, cost write-up | ⏳ |
 
 ## Quickstart
@@ -114,6 +115,23 @@ cdc.app.orders-value (version 1, compatibility FULL_TRANSITIVE):
   REJECTED  change a column's type (subtotal_cents: int -> string)
 ```
 
+### 5. Monitoring and alerts
+```bash
+make observe-up  # Prometheus + Grafana + postgres_exporter; creates the read-only `monitor` role
+```
+Open **http://localhost:3000** (Grafana: anyone can view read-only; admin login `admin`/`admin`
+from `.env.example`). The **CDC pipeline** dashboard opens by default: replication slot and
+retained WAL, Debezium state and capture lag, throughput per topic, consumer lag, and the six CDC
+alerts with links to the [runbook](docs/runbook.md#phase-5a-observability). Prometheus is at
+http://localhost:9090. `make observe-down` stops them.
+
+Drill it: with the simulator running, `make cdc-pause`. The connector alert fires after about
+1m15s, the heartbeat and retained-WAL pages after about 3–3.5 minutes. `make cdc-resume` clears
+them within a minute. Below: the second pause drill, with the retained-WAL, heartbeat and
+connector alerts firing.
+
+![CDC pipeline dashboard during the pause drill](docs/img/drill-pause-wal-firing.png)
+
 Useful targets: `make help`, `make cdc-status`, `make cdc-slot` (WAL held by the replication
 slot), `make cdc-pause` / `make cdc-resume`, `make psql`, `make down`, `make clean` (deletes data).
 
@@ -156,6 +174,8 @@ Each one was run on purpose; results and fixes are in the [runbook](docs/runbook
 |---|---|---|
 | `kill -9` Kafka Connect mid-traffic | slot went inactive and held WAL; on restart Debezium resumed from its last committed LSN | none (`cdc-verify` OK) |
 | Pause the connector 2 minutes | retained WAL grew 29 kB → 252 kB; drained within 15 s of resume | none |
+| Pause, with monitoring on (Phase 5a) | "connector not RUNNING" fired after 1m13s, the retained-WAL page after 3m33s (338 KiB), the end-to-end heartbeat page after about 3 min; all cleared within 42 s of resume | none (`cdc-verify` OK) |
+| `kill -9` Kafka Connect, with monitoring on | "connector not RUNNING" fired after 1m11s, slot inactive after 2m11s, heartbeat page after 2m51s; cleared 26 s after restart | none |
 | Stop Postgres under the connector | retriable error, backoff, automatic reconnect, task stayed RUNNING | none |
 | Ship `tip_cents int → bigint` | contract check flags it; at runtime the registry returns 409 and the task FAILS instead of publishing an incompatible schema | none, but the slot holds WAL until someone acts |
 
@@ -163,9 +183,9 @@ Each one was run on purpose; results and fixes are in the [runbook](docs/runbook
 ```bash
 make venv              # local venv with dev tools (Python 3.11+, picked by .python-version)
 make lint              # ruff
-make test-unit         # 48 fast tests, no database
+make test-unit         # 54 fast tests, no database (includes observability file checks)
 make test-integration  # 11 tests: simulator invariants + contract checks against real Postgres
-make test-e2e          # 4 tests on the running CDC stack (needs `make cdc-up`)
+make test-e2e          # CDC end-to-end tests + observability checks (needs `make cdc-up observe-up`)
 ```
 Integration tests use their own `delivery_test` database and never touch your demo data. CI runs
 lint, unit, integration, the full CDC end-to-end suite, and a Docker smoke test.
@@ -173,7 +193,8 @@ lint, unit, integration, the full CDC end-to-end suite, and a Docker smoke test.
 ## Running on a laptop
 Each layer is a Compose **profile**, so you only run what the current phase needs. Through Phase 2
 the whole stack uses about 1 GB of RAM (Kafka Connect ~550 MB, Redpanda ~230 MB, Postgres ~60 MB,
-Console ~50 MB). Spark and Trino arrive later, with memory caps.
+Console ~50 MB). The `observe` profile adds about 0.45 GB (Grafana ~330 MB,
+Prometheus ~85 MB, postgres_exporter ~30 MB; limits 512/192/64 MB). Spark and Trino arrive later, with memory caps.
 See [ADR 0007](docs/adr/0007-compose-profiles-for-laptop-limits.md).
 
 | Port | Service |
@@ -183,15 +204,25 @@ See [ADR 0007](docs/adr/0007-compose-profiles-for-laptop-limits.md).
 | 8083 | Kafka Connect REST API |
 | 18081 | Schema Registry |
 | 19092 | Kafka API (from the host) |
+| 19644 | Redpanda Admin API and metrics |
+| 3000 | Grafana (Phase 5a) |
+| 9090 | Prometheus (Phase 5a) |
+
+Every host port can be moved with a variable in `.env` (`POSTGRES_PORT`, `CONSOLE_PORT`,
+`CONNECT_PORT`, `KAFKA_PORT`, `SCHEMA_REGISTRY_PORT`, `REDPANDA_ADMIN_PORT`, `GRAFANA_PORT`,
+`PROMETHEUS_PORT`); see `.env.example`. Host-side tools then need `CDC_CONNECT_URL`,
+`CDC_BOOTSTRAP_SERVERS`, `CDC_SCHEMA_REGISTRY_URL`, `DATABASE_URL`, `PROMETHEUS_PORT` and
+`GRAFANA_PORT` pointed at the new ports.
 
 ## Repository layout
 ```
 app_db/migrations/    numbered SQL migrations (forward-only, checksummed)
 simulator/            the app simulator: engine, actors, state machine, Postgres repository
-cdc/connect/          Kafka Connect image: Debezium + Confluent Avro converter (pinned, checksummed)
+cdc/connect/          Kafka Connect image: Debezium + Avro converter + JMX exporter (pinned, checksummed)
 cdc/connectors/       the Debezium connector config (config as code)
 cdc/postgres/         CDC role, publication and heartbeat setup; slot report
 cdc/src/cdc_tools/    `cdc` CLI: register, tail, verify, contracts
+observe/              Prometheus config, postgres_exporter queries, monitoring role, Grafana dashboard and alerts (as code)
 contracts/            data contracts, one YAML per dataset
 docs/                 architecture, data model, ADRs, runbook, learning notes per phase
 ```
@@ -199,7 +230,7 @@ docs/                 architecture, data model, ADRs, runbook, learning notes pe
 ## Docs
 - [Architecture](docs/architecture.md) · [Data model and event catalog](docs/data-model.md) · [Data contracts](contracts/README.md) · [Runbook](docs/runbook.md)
 - [Architecture Decision Records](docs/adr/)
-- Learning notes: [Phase 1: OLTP modeling and the simulator](docs/learning/phase-1.md) · [Phase 2: CDC, Kafka and data contracts](docs/learning/phase-2.md)
+- Learning notes: [Phase 1: OLTP modeling and the simulator](docs/learning/phase-1.md) · [Phase 2: CDC, Kafka and data contracts](docs/learning/phase-2.md) · [Phase 5a: observing a CDC pipeline](docs/learning/phase-5a-observability.md)
 
 ## License
 MIT

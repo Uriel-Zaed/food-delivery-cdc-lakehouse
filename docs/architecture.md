@@ -111,3 +111,47 @@ How a change travels:
 restarts (proven by `make cdc-verify` after each failure drill). **Not guaranteed:** ordering
 across tables or partitions. A transaction's `order_items` events can arrive before its `orders`
 event, and Phase 3 must handle that.
+
+## Phase 5a (built): monitoring the CDC path
+
+```mermaid
+flowchart LR
+    subgraph src[source]
+        PG[(Postgres)] --- PGX[postgres_exporter<br/>role: monitor<br/>custom SQL]
+    end
+    subgraph cap[capture]
+        DBZ[Kafka Connect + Debezium<br/>JMX exporter javaagent :9404]
+    end
+    subgraph tr[transport]
+        RP[[Redpanda<br/>/public_metrics :9644]]
+    end
+    PROM[(Prometheus<br/>15 s scrape, 2 d retention)]
+    PGX -->|cdc_slot_*, cdc_wal_*, cdc_heartbeat_*| PROM
+    DBZ -->|kafka_connect_*, debezium_metrics_*, jvm_*| PROM
+    RP -->|redpanda_kafka_*| PROM
+    PROM --> GRAF[Grafana<br/>dashboard 'CDC pipeline'<br/>6 alert rules, every 20 s]
+    GRAF -.->|runbook_url| RB[/docs/runbook.md/]
+    FILES[/observe/: datasource, dashboard JSON, alert rules/] -->|provisioned at start| GRAF
+```
+
+| Layer | What we watch | Metric (source) | Alert |
+|---|---|---|---|
+| Source | WAL pinned by the slot | `cdc_slot_retained_wal_bytes` (postgres_exporter, custom SQL) | retained WAL > 256 KiB: **page** |
+| Source | someone is reading the slot | `cdc_slot_active` | slot inactive / missing: ticket |
+| Source | WAL write speed (time to full disk) | `rate(cdc_wal_written_bytes)` | dashboard only |
+| Capture | connector and task state | `kafka_connect_connector[_task]_status{status}` (JMX exporter) | not RUNNING or Connect down: ticket |
+| Capture | commit → Debezium delay | `debezium_metrics_millisecondsbehindsource` | > 30 s: ticket |
+| Capture | throughput, back-pressure, heap | `kafka_connect_source_task_source_record_write_total`, `debezium_metrics_queueremainingcapacity`, `jvm_memory_used_bytes` | dashboard only |
+| Transport | heartbeat delivered end to end | `redpanda_kafka_records_produced_total{redpanda_topic="cdc.cdc.heartbeat"}` | none in 2 min: **page** |
+| Transport | throughput per topic, consumer lag, partition health | `redpanda_kafka_records_produced_total`, `redpanda_kafka_consumer_group_lag_sum`, `redpanda_cluster_unavailable_partitions` | lag > 100 and growing: ticket |
+
+Design choices: [ADR 0015](adr/0015-prometheus-and-grafana-as-code.md) (Prometheus + Grafana,
+everything provisioned from files), [ADR 0016](adr/0016-metric-sources-for-cdc.md) (one exporter
+per layer, least-privilege `monitor` role), [ADR 0017](adr/0017-cdc-alerting-pages-vs-tickets.md)
+(page on symptoms, ticket on causes). What each alert means and what to do:
+[runbook](runbook.md#phase-5a-observability).
+
+**Extension points, not built yet:** `observe/prometheus/prometheus.yml` has commented scrape
+jobs for the Spark streaming driver (Phase 3: `/metrics/prometheus`) and a freshness exporter
+(Phase 5b: `lakehouse_table_last_commit_timestamp_seconds{layer, table}`), the dashboard has a
+collapsed placeholder row for each, and the alert file lists the rules they will add.

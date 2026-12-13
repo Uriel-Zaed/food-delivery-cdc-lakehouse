@@ -12,3 +12,6 @@
 | [0007](0007-compose-profiles-for-laptop-limits.md) | Docker Compose profiles to fit a 16 GB laptop |
 | [0008](0008-data-contracts-and-full-transitive-compatibility.md) | Data contracts in git, enforced by CI and the Schema Registry |
 | [0009](0009-avro-with-confluent-converter.md) | Avro with Confluent's converter for CDC events |
+| [0015](0015-prometheus-and-grafana-as-code.md) | Prometheus and Grafana, provisioned as code, for pipeline monitoring |
+| [0016](0016-metric-sources-for-cdc.md) | Where the CDC metrics come from: postgres_exporter, JMX exporter, Redpanda |
+| [0017](0017-cdc-alerting-pages-vs-tickets.md) | CDC alerts: page on symptoms, ticket on causes, every alert has a runbook |

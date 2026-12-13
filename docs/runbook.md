@@ -90,3 +90,105 @@ A table created outside the `app` schema is not captured: that's by design.
 Most likely the simulator was still writing (changes after the check started). Run `make stop-sim`
 and verify again. A persistent mismatch is a real bug: keep the topics (don't `make clean`) and
 replay it with `docker compose --profile tools run --rm cdc-tools tail <table> --from-beginning`.
+
+## Phase 5a: observability
+
+Grafana at http://localhost:3000 (dashboard **CDC pipeline**, read-only without login; admin in
+`.env`), Prometheus at http://localhost:9090. Start with `make observe-up` after `make cdc-up`.
+Every alert below links here. Severity `page` = act now; `ticket` = working hours.
+The alert timings quoted were measured in drills with the simulator writing at 1x speed.
+
+### Alert: CDC retained WAL high
+**Severity: page.** `cdc_slot_retained_wal_bytes` > 256 KiB for 1 minute.
+**Meaning:** the slot pins that much WAL on the Postgres disk and it is not being released. Left
+alone this fills the app database's disk (see
+[the replication slot's retained WAL keeps growing](#the-replication-slots-retained-wal-keeps-growing)).
+**Check:** the dashboard's "Connector task" and "Heartbeats in Kafka" stats; `make cdc-status`;
+`make cdc-slot`. The usual cause is one of the alerts below firing too.
+**Fix:** resume or restart the connector (`make cdc-resume`, or
+`docker compose --profile tools run --rm cdc-tools restart`). The WAL drains within seconds once
+Debezium confirms an LSN. **Time to act:** free disk ÷ "WAL write rate" panel. If the connector
+can't come back before the disk fills, drop the slot (data loss for CDC, re-snapshot after).
+**Drill (pause, simulator at 1x):** paused at 18:46:17. Retained WAL grew at about 2 kB/s,
+crossed 256 KiB after 2m26s, the alert went Pending at +2m33s and **fired at +3m33s** (peak
+338 KiB). `make cdc-resume` at 18:50:13: the WAL drained to 12.8 kB within 31 s and the alert
+cleared at +37 s. A second pause (19:02:21) gave the same picture: WAL page at +3m19s,
+heartbeat page at +2m59s, everything Normal 42 s after resume.
+[Screenshot of the second pause](img/drill-pause-wal-firing.png). `make cdc-verify` afterwards: every
+table OK.
+**Seen by accident:** the integration tests recreate `delivery_test` on the same Postgres. WAL is
+per *cluster*, so that burst (about 35 MB) was retained by the slot until Debezium's next
+confirmation: retained WAL hit 34 MB, the alert went Pending, and recovered before its 1-minute
+`for` ran out. This is why the heartbeat exists, and why the alert waits a minute.
+
+### Alert: CDC heartbeat stale
+**Severity: page.** Fewer than 1 heartbeat reached topic `cdc.cdc.heartbeat` in 2 minutes
+(healthy: about 12).
+**Drills:** pause → Pending at +1m59s, **firing at +2m59s**, while the row in Postgres stayed 0–10 s
+old. `kill -9` on Connect → firing at +2m51s. Both cleared about 25 s after recovery.
+**Meaning:** nothing is flowing end to end, whatever the cause: Connect down, task paused or
+FAILED, Postgres unreachable, Redpanda down.
+**Check:** which other alert is firing; the "Connector and task state" panel; Connect logs
+(`docker compose --profile cdc logs --tail 100 connect`).
+**Note:** the "age of cdc.heartbeat row" line can look healthy while this fires. With the
+connector *paused*, Debezium keeps updating the row but delivers nothing. Trust the delivered count.
+
+### Alert: CDC connector or task not RUNNING
+**Severity: ticket.** No `kafka_connect_connector_status{status="running"}` or
+`kafka_connect_connector_task_status{status="running"}` series for `postgres-app`, for 1 minute.
+**Meaning:** the connector or its task is PAUSED, FAILED, UNASSIGNED or deleted, or Kafka Connect
+itself is down (its metrics vanish, and `up{job="kafka-connect"}` is 0).
+**Fix:** `make cdc-status`. PAUSED → `make cdc-resume`. FAILED → read the trace in
+`make cdc-status` / Connect logs; a 409 from the registry is
+[the schema incompatibility case](#task-failed-schema-being-registered-is-incompatible-http-409).
+Connect down → `docker compose --profile cdc up -d connect` (see
+[Kafka Connect crashed or was killed](#kafka-connect-crashed-or-was-killed)).
+**Drills:** pause → Pending after 13 s, **firing after 1m13s**, cleared 17 s after resume.
+`docker kill -s KILL fd-obs-connect-1` (18:51:59) → Pending after 11 s (the scrape failed, the
+series went stale at once), **firing after 1m11s**; "slot inactive" fired at +2m11s and the
+heartbeat page at +2m51s. Retained WAL reached 233 KiB in those 3 minutes, just under the page
+threshold. Docker did *not* restart the container (`docker kill` counts as a manual stop for
+`restart: unless-stopped`; a JVM crash inside would be restarted). After
+`docker compose --profile cdc up -d connect` (18:55:04) all three alerts cleared within 26 s and
+the slot drained to 4.6 kB. [Screenshot](img/drill-kill-connect.png).
+
+### Alert: CDC replication slot inactive
+**Severity: ticket.** `cdc_slot_active < 1` for 2 minutes, or the slot `dbz_app` is missing.
+**Meaning:** no client is streaming from the slot, so it can't advance. Pausing does *not* trigger
+this (Debezium keeps the replication connection open); a dead Connect does.
+**Fix:** as for "connector not RUNNING". If the slot is gone (someone dropped it, or
+`max_slot_wal_keep_size` invalidated it: `cdc_slot_lost = 1`), CDC must re-snapshot: delete and
+re-register the connector with `snapshot.mode=initial`, and tell consumers.
+
+### Alert: CDC capture lag high
+**Severity: ticket.** Debezium `MilliSecondsBehindSource` > 30 s for 2 minutes (normal: under 0.5 s).
+**Meaning:** Debezium processes changes much later than they were committed. Causes: a write burst
+(bulk update, backfill), Redpanda slow or throttling, Connect starved of CPU/heap (see the JVM heap
+panel), Debezium queue full ("queue free capacity" near 0).
+**Note:** the value is per *last event*; it freezes while nothing streams. Read it with the
+heartbeat count.
+
+### Alert: Kafka consumer lag growing
+**Severity: ticket.** A consumer group is more than 100 messages behind and further behind than
+10 minutes ago, for 5 minutes.
+**Meaning:** a downstream consumer (Phase 3: Spark) is slower than the producer or stopped.
+**Fix:** check the consumer's logs and throughput; scale it or fix it. It becomes urgent as lag
+age approaches topic retention (24 h): past that, unread events are deleted.
+**Drill:** a consumer group `drill-slow-consumer` read one message of
+`cdc.app.courier_locations` and stopped (`rpk topic consume ... -g drill-slow-consumer -n 1`).
+Its lag passed 100 about a minute and a half later, the alert went Pending at 18:57:00 and fired
+at 19:02:00 (lag 230). `rpk group delete drill-slow-consumer` cleared it.
+Note: `rpk group describe` showed lag 325 while the metric said 116. Redpanda's metric counts only
+partitions the group has committed offsets for; rpk counts uncommitted partitions from offset 0.
+
+### Grafana shows "No data", or a target is down
+`make ps`; Prometheus → Status → Targets (http://localhost:9090/targets). `postgres` down: the
+exporter can't log in. Run `make observe-setup` (creates the `monitor` role; needs `make cdc-up`
+first for the heartbeat grant). `kafka-connect` down: Connect is down, or the image was built
+before Phase 5a (no JMX agent): `make observe-up` rebuilds it.
+
+### I edited a dashboard or alert rule and nothing changed
+Dashboards reload from `observe/grafana/dashboards/` every 30 s; UI edits are refused on purpose.
+Alert rules and the datasource load at start: `docker compose --profile observe restart grafana`.
+Prometheus: `make observe-reload`. Alert-group `interval` must be a multiple of 10 s, or Grafana
+refuses to start (check `docker compose --profile observe logs grafana`).
