@@ -36,12 +36,20 @@ SETTINGS = LakeSettings()
 
 @pytest.fixture(scope="module")
 def lake():
-    try:
-        lake = Lake(SETTINGS.pyiceberg_properties)
-        lake.catalog.load_table("silver.orders")
-    except Exception as e:
-        pytest.fail(f"lake not reachable or not initialised ({e}): run `make stream-up` first")
-    return lake
+    # Spark reports healthy as soon as its UI is up, but creates the tables in its first
+    # micro-batch, seconds to a minute later (slower on a CI runner). Wait for them.
+    deadline = time.monotonic() + 300
+    while True:
+        try:
+            lake = Lake(SETTINGS.pyiceberg_properties)
+            lake.catalog.load_table("silver.orders")
+            return lake
+        except Exception as e:
+            if time.monotonic() > deadline:
+                pytest.fail(
+                    f"lake not reachable or not initialised ({e}): run `make stream-up` first"
+                )
+            time.sleep(5)
 
 
 @pytest.fixture(scope="module")

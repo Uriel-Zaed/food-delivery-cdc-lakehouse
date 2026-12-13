@@ -101,12 +101,6 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - name: Free runner disk (the Spark, Connect and Redpanda images need several GB)
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker system df
-          df -h /
       - run: pip install -e ".[dev]"
       - name: Start CDC, the lake and the Spark stream
         run: make stream-up
