@@ -36,10 +36,17 @@ class MigrationError(RuntimeError):
     pass
 
 
-def migrate(conn: psycopg.Connection, migrations_dir: Path | None = None) -> list[str]:
-    """Apply pending migrations. Returns the versions applied in this call."""
+def migrate(
+    conn: psycopg.Connection, migrations_dir: Path | None = None, target: str | None = None
+) -> list[str]:
+    """Apply pending migrations, up to and including ``target`` (e.g. "001") if given.
+
+    Returns the versions applied in this call.
+    """
     directory = migrations_dir or default_migrations_dir()
     files = sorted(directory.glob("*.sql"))
+    if target is not None:
+        files = [f for f in files if f.name.split("_", 1)[0] <= target]
     if not files:
         raise MigrationError(f"no migrations found in {directory}")
 

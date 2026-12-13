@@ -57,6 +57,13 @@ class PostgresRepository:
     def load_world(self) -> World:
         w = World()
         with self.conn.cursor(row_factory=dict_row) as cur:
+            w.order_columns = {
+                r["column_name"]
+                for r in cur.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'app' AND table_name = 'orders'"
+                )
+            }
             for r in cur.execute("SELECT zone_id, name, center_lat, center_lon FROM app.zones"):
                 w.zones[r["zone_id"]] = Zone(
                     r["zone_id"], r["name"], r["center_lat"], r["center_lon"]
@@ -123,21 +130,34 @@ class PostgresRepository:
 
     # -- orders -----------------------------------------------------------------
     def insert_order(self, order: NewOrder) -> tuple[int, list[int]]:
-        row = self.conn.execute(
-            """INSERT INTO app.orders (customer_id, restaurant_id, subtotal_cents, delivery_fee_cents,
-                                       tip_cents, delivery_lat, delivery_lon, placed_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING order_id""",
-            (
-                order.customer_id,
-                order.restaurant_id,
-                order.subtotal_cents,
-                order.delivery_fee_cents,
-                order.tip_cents,
-                order.delivery_lat,
-                order.delivery_lon,
-                order.placed_at,
-            ),
-        ).fetchone()
+        columns = [
+            "customer_id",
+            "restaurant_id",
+            "subtotal_cents",
+            "delivery_fee_cents",
+            "tip_cents",
+            "delivery_lat",
+            "delivery_lon",
+            "placed_at",
+        ]
+        values = [
+            order.customer_id,
+            order.restaurant_id,
+            order.subtotal_cents,
+            order.delivery_fee_cents,
+            order.tip_cents,
+            order.delivery_lat,
+            order.delivery_lon,
+            order.placed_at,
+        ]
+        if order.promo_code is not None:
+            columns.append("promo_code")
+            values.append(order.promo_code)
+        query = sql.SQL("INSERT INTO app.orders ({}) VALUES ({}) RETURNING order_id").format(
+            sql.SQL(", ").join(map(sql.Identifier, columns)),
+            sql.SQL(", ").join(sql.Placeholder() * len(values)),
+        )
+        row = self.conn.execute(query, values).fetchone()
         assert row is not None
         order_id = row[0]
         self.op_counts["orders.insert"] += 1

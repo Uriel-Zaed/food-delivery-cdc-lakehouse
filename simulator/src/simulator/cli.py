@@ -35,11 +35,13 @@ def _raise_keyboard_interrupt(signum: int, frame: object) -> None:
 
 
 @app.command()
-def migrate() -> None:
+def migrate(
+    target: Annotated[str | None, typer.Option(help="Stop after this version, e.g. 001")] = None,
+) -> None:
     """Apply pending database migrations."""
     _setup_logging()
     with connect(DatabaseSettings().database_url) as conn:
-        run_migrations(conn)
+        run_migrations(conn, target=target)
 
 
 @app.command()

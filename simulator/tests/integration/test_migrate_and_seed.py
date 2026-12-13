@@ -7,7 +7,8 @@ pytestmark = pytest.mark.integration
 
 
 def test_migrations_apply_once(conn):
-    assert migrate(conn) == ["001_initial_schema"]
+    assert migrate(conn, target="001") == ["001_initial_schema"]
+    assert migrate(conn) == ["002_orders_promo_code"]
     assert migrate(conn) == []
     assert conn.execute("SHOW wal_level").fetchone()[0] == "logical"
 

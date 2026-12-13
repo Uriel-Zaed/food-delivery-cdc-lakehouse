@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 DELIVERY_FEES = [199, 249, 299, 349]
+PROMO_CODES = ["WELCOME10", "LUNCH5", "FREEDELIVERY", "WEEKEND15"]
 TIPS, TIP_WEIGHTS = [0, 100, 150, 200, 300], [50, 15, 15, 12, 8]
 
 
@@ -122,6 +123,9 @@ class OrderActor:
             placed_at=sim.clock.now(),
             lines=lines,
         )
+        # Only once migration 002 added the column: the app adapts to its own schema.
+        if "promo_code" in sim.world.order_columns and rng.random() < sim.cfg.promo_code_pct:
+            new.promo_code = rng.choice(PROMO_CODES)
         order_id, item_ids = sim.repo.insert_order(new)
         for line, item_id in zip(lines, item_ids, strict=True):
             line.order_item_id = item_id

@@ -39,6 +39,10 @@ class SimConfig(BaseSettings):
     orders_per_minute_peak: float = Field(4.0, gt=0)
     burst_multiplier: float = Field(1.0, gt=0, description="chaos: multiply order arrivals")
 
+    promo_code_pct: float = Field(
+        0.15, ge=0, le=1, description="orders with a promo (needs migration 002)"
+    )
+
     # Couriers
     courier_online_share: float = Field(0.75, ge=0, le=1)
     location_interval_seconds: float = Field(30.0, gt=0)

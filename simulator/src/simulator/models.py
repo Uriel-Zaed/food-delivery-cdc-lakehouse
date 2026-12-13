@@ -79,6 +79,7 @@ class NewOrder:
     delivery_lon: float
     placed_at: datetime
     lines: list[OrderLine]
+    promo_code: str | None = None
 
 
 @dataclass
@@ -105,5 +106,7 @@ class World:
     couriers: dict[int, Courier] = field(default_factory=dict)
     # customer_id -> zone_id
     customers: dict[int, int] = field(default_factory=dict)
+    # Columns of app.orders, so the app can use new columns only once a migration added them.
+    order_columns: set[str] = field(default_factory=set)
     # Orders still in flight when the simulator (re)starts.
     active_orders: dict[int, ActiveOrder] = field(default_factory=dict)
