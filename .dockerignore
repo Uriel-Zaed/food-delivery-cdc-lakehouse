@@ -6,3 +6,4 @@
 docs
 simulator/tests
 .env
+stream/tests
