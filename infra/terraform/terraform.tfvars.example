@@ -1,0 +1,12 @@
+# Copy to terraform.tfvars (gitignored) and fill in. Never commit the real file.
+budget_alert_email = "you@example.com"
+
+# Everything below has a sensible default; uncomment to override.
+# aws_region                     = "eu-west-1"
+# env                            = "dev"
+# owner                          = "data-platform"
+# cost_center                    = "portfolio"
+# monthly_budget_usd             = 5
+# athena_bytes_scanned_cutoff    = 1073741824 # 1 GiB
+# athena_results_retention_days  = 7
+# pipeline_trusted_principal_arns = ["arn:aws:iam::123456789012:user/your-admin-user"]
