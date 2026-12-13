@@ -21,10 +21,10 @@ up: ## Start Postgres and wait until it is healthy
 	docker compose --profile core up -d --wait postgres
 
 down: ## Stop every container (data is kept)
-	$(COMPOSE) down
+	$(COMPOSE) --profile observe down
 
 clean: ## Stop everything and DELETE the data volumes
-	$(COMPOSE) down -v --remove-orphans
+	$(COMPOSE) --profile observe down -v --remove-orphans
 
 ps: ## Show running services
 	$(COMPOSE) ps
