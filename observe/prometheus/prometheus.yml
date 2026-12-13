@@ -1,0 +1,55 @@
+# Prometheus: what to scrape, and how often. `make observe-up` loads this file; after an edit,
+# `curl -X POST localhost:${PROMETHEUS_PORT:-9090}/-/reload` re-reads it without a restart.
+global:
+  scrape_interval: 15s     # resolution of every graph and alert
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    env: laptop
+
+scrape_configs:
+  # ---- Source: Postgres (replication slot, retained WAL, heartbeat) via postgres_exporter
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+        labels: {layer: source}
+
+  # ---- Capture: Kafka Connect + Debezium JMX metrics via the JMX exporter javaagent
+  - job_name: kafka-connect
+    static_configs:
+      - targets: ["connect:9404"]
+        labels: {layer: capture}
+
+  # ---- Transport: Redpanda's own metrics. /public_metrics is the stable, low-cardinality set
+  #      (throughput per topic, consumer-group lag, cluster health); /metrics is for debugging.
+  - job_name: redpanda
+    metrics_path: /public_metrics
+    static_configs:
+      - targets: ["redpanda:9644"]
+        labels: {layer: transport}
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels: {layer: meta}
+
+  # ---- Extension point: Phase 3 (Spark Structured Streaming) -----------------------------
+  # Spark 3.x serves driver metrics in Prometheus format when started with
+  #   spark.ui.prometheus.enabled=true
+  #   spark.metrics.conf.*.sink.prometheusServlet.class=org.apache.spark.metrics.sink.PrometheusServlet
+  # Uncomment and point at the streaming driver's UI port. The "Spark streaming" dashboard row is
+  # waiting for: input rows/s, processing rate, batch duration, and the Kafka source offset lag.
+  # - job_name: spark-streaming
+  #   metrics_path: /metrics/prometheus
+  #   static_configs:
+  #     - targets: ["spark-stream:4040"]
+  #       labels: {layer: lake}
+
+  # ---- Extension point: Phase 5b (freshness) ----------------------------------------------
+  # A small freshness exporter (or Dagster) publishing, per table:
+  #   lakehouse_table_last_commit_timestamp_seconds{layer="silver", table="orders"}
+  # so the "Freshness" row can show now() - last commit, and alert on SLA breaches.
+  # - job_name: freshness
+  #   static_configs:
+  #     - targets: ["freshness-exporter:9500"]
+  #       labels: {layer: serve}

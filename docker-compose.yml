@@ -3,7 +3,8 @@
 #   sim   - the order simulator (the "app" writing to Postgres)
 #   cdc   - change data capture: Redpanda (+ Schema Registry), Kafka Connect/Debezium, Console
 #   tools - one-off commands (cdc tail/verify, contracts), run with `docker compose run`
-# Later phases add: lake, stream, query, orchestrate, observe.
+#   observe - Prometheus, Grafana and the Postgres exporter (Phase 5a)
+# Later phases add: lake, stream, query, orchestrate.
 name: food-delivery
 
 x-sim-env: &sim-env
@@ -36,7 +37,7 @@ services:
       - -c
       - shared_buffers=128MB
     ports:
-      - "${PG_HOST_PORT:-5432}:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -73,14 +74,14 @@ services:
       - --smp=1
       - --memory=768M
       - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
-      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:${KAFKA_PORT:-19092}
       - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
       - --rpc-addr=redpanda:33145
       - --advertise-rpc-addr=redpanda:33145
     ports:
-      - "19092:19092" # Kafka API (from the host)
-      - "18081:18081" # Schema Registry (from the host)
-      - "19644:9644"  # Admin API and Prometheus metrics
+      - "${KAFKA_PORT:-19092}:19092" # Kafka API (from the host)
+      - "${SCHEMA_REGISTRY_PORT:-18081}:18081" # Schema Registry (from the host)
+      - "${REDPANDA_ADMIN_PORT:-19644}:9644" # Admin API and Prometheus metrics
     volumes:
       - redpanda-data:/var/lib/redpanda/data
     healthcheck:
@@ -122,7 +123,7 @@ services:
       # Commit source offsets (and so confirm LSNs to Postgres) every 5 s instead of 60 s.
       OFFSET_FLUSH_INTERVAL_MS: 5000
     ports:
-      - "8083:8083" # Kafka Connect REST API
+      - "${CONNECT_PORT:-8083}:8083" # Kafka Connect REST API
     healthcheck:
       test: ["CMD-SHELL", "curl -fs http://localhost:8083/connector-plugins >/dev/null"]
       interval: 5s
@@ -157,7 +158,7 @@ services:
             - name: local
               url: http://connect:8083
     ports:
-      - "8080:8080" # web UI: topics, messages (Avro decoded), schemas, connectors
+      - "${CONSOLE_PORT:-8080}:8080" # web UI: topics, messages (Avro decoded), schemas, connectors
     mem_limit: 256m
     restart: unless-stopped
 
@@ -179,6 +180,80 @@ services:
       - ./cdc/connectors:/app/cdc/connectors:ro
     mem_limit: 256m
 
+  # ---------------------------------------------------------------- observe (Phase 5a)
+  # Metrics pipeline: exporters expose /metrics, Prometheus scrapes and stores them (2 days),
+  # Grafana draws the dashboard and evaluates the alert rules. Everything is provisioned from
+  # files in observe/, so `make observe-up` on a fresh machine gives the same dashboards and alerts.
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: ["observe"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=2d
+      - --storage.tsdb.retention.size=512MB
+      - --web.enable-lifecycle # POST /-/reload re-reads prometheus.yml after an edit
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./observe/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9090/-/ready >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    mem_limit: 192m # ~4.5k series: ~70 MB heap, the rest is page cache
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    profiles: ["observe"]
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      # Dev credentials from .env (see .env.example). Viewers need no login: anonymous read-only.
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/cdc-pipeline.json
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./observe/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observe/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+    mem_limit: 512m # Grafana 13: ~250 MB at start, ~300 MB after 30 min; 256m/384m meant constant reclaim
+    restart: unless-stopped
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    profiles: ["observe"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Logs in as `monitor`, a read-only role (observe/postgres/monitoring.sql), never as the owner.
+      DATA_SOURCE_URI: postgres:5432/${POSTGRES_DB:-delivery}?sslmode=disable
+      DATA_SOURCE_USER: monitor
+      DATA_SOURCE_PASS: ${MONITOR_DB_PASSWORD:-monitor}
+      PG_EXPORTER_EXTEND_QUERY_PATH: /etc/postgres-exporter/queries.yaml
+    volumes:
+      - ./observe/postgres-exporter/queries.yaml:/etc/postgres-exporter/queries.yaml:ro
+    mem_limit: 64m
+    restart: unless-stopped
+
 volumes:
   pgdata:
   redpanda-data:
+  prometheus-data:

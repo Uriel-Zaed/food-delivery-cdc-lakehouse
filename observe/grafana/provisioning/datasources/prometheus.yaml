@@ -1,0 +1,12 @@
+# Grafana datasource, provisioned from code: the fixed uid lets dashboards and alert rules refer to it.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s # = Prometheus scrape_interval, so $__rate_interval is never too short

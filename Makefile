@@ -21,10 +21,10 @@ up: ## Start Postgres and wait until it is healthy
 	docker compose --profile core up -d --wait postgres
 
 down: ## Stop every container (data is kept)
-	$(COMPOSE) down
+	$(COMPOSE) --profile observe down
 
 clean: ## Stop everything and DELETE the data volumes
-	$(COMPOSE) down -v --remove-orphans
+	$(COMPOSE) --profile observe down -v --remove-orphans
 
 ps: ## Show running services
 	$(COMPOSE) ps
@@ -92,6 +92,27 @@ cdc-resume: ## Resume the connector from its last committed position
 
 cdc-down: ## Stop the CDC services (Postgres keeps running)
 	docker compose --profile cdc stop redpanda connect console
+
+# ---------- observability (Phase 5a) ----------
+OBSERVE := docker compose --profile core --profile cdc --profile observe
+.PHONY: observe-up observe-setup observe-down observe-reload
+observe-up: ## Start Prometheus, Grafana and the Postgres exporter (run after `make cdc-up`)
+	$(OBSERVE) up -d --build --wait postgres redpanda connect prometheus grafana postgres-exporter
+	$(MAKE) --no-print-directory observe-setup
+	@echo "Grafana: http://localhost:$${GRAFANA_PORT:-3000} (anonymous read-only; admin login in .env)  |  Prometheus: http://localhost:$${PROMETHEUS_PORT:-9090}"
+
+observe-setup: ## Create the read-only `monitor` role and turn on Redpanda consumer-lag metrics (idempotent)
+	@docker compose --profile core exec -T -e MON_PASSWORD="$${MONITOR_DB_PASSWORD:-monitor}" postgres \
+		sh -c 'psql -q -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v ON_ERROR_STOP=1 -v monitor_password="$$MON_PASSWORD"' < observe/postgres/monitoring.sql
+	@docker compose --profile cdc exec -T redpanda rpk cluster config set enable_consumer_group_metrics '["group","partition","consumer_lag"]' >/dev/null
+	@docker compose --profile cdc exec -T redpanda rpk cluster config set consumer_group_lag_collection_interval_sec 15 >/dev/null
+	@echo "Redpanda consumer-group lag metrics on (refreshed every 15 s)"
+
+observe-reload: ## Re-read prometheus.yml after editing it (Grafana re-reads dashboards by itself)
+	curl -fsS -X POST http://localhost:$${PROMETHEUS_PORT:-9090}/-/reload && echo "Prometheus config reloaded"
+
+observe-down: ## Stop Prometheus, Grafana and the exporter (metrics history is kept)
+	docker compose --profile observe stop prometheus grafana postgres-exporter
 
 # ---------- data contracts ----------
 .PHONY: contracts-check contracts-apply contracts-whatif
