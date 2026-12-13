@@ -111,3 +111,31 @@ How a change travels:
 restarts (proven by `make cdc-verify` after each failure drill). **Not guaranteed:** ordering
 across tables or partitions. A transaction's `order_items` events can arrive before its `orders`
 event, and Phase 3 must handle that.
+
+## Phase 6a (written, not applied): AWS footprint
+
+```mermaid
+flowchart LR
+    subgraph laptop[laptop]
+        SPK[Spark] & DBT[dbt-athena]
+    end
+    subgraph aws[AWS account, Terraform: infra/terraform]
+        ROLE{{IAM role<br/>fd-lakehouse-dev-pipeline}}
+        LAKE[(S3 lake bucket<br/>warehouse/bronze, silver, gold<br/>versioned, SSE-S3, TLS-only)]
+        GLUE[Glue Data Catalog<br/>databases bronze, silver, gold]
+        WG[Athena workgroup, engine v3<br/>1 GiB scan cap, enforced]
+        RES[(S3 results bucket<br/>expires after 7 days)]
+        BUD[/"Budget: $5 per month"/]
+    end
+    SPK & DBT -->|assume| ROLE
+    SPK -->|Iceberg data + metadata| LAKE
+    SPK -->|commit: UpdateTable| GLUE
+    DBT -->|SQL| WG
+    WG --> GLUE & LAKE
+    WG -->|results| RES
+```
+
+Same tables, same names: the Glue catalog replaces the REST catalog and S3 replaces MinIO through
+configuration only. Terraform owns the buckets, databases, workgroup, role and budget; Spark and
+dbt own the tables ([ADR 0020](adr/0020-glue-catalog-engines-own-tables.md)). Details and the
+apply → verify → destroy walkthrough: [infra/terraform/README.md](../infra/terraform/README.md).

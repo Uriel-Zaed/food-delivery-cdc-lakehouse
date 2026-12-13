@@ -1,0 +1,16 @@
+# Provider plugins and modules downloaded by `terraform init`
+.terraform/
+# State can contain secrets and is never committed (see backend.tf for the team setup)
+*.tfstate
+*.tfstate.*
+*.tflock
+# Real variable values (email address); the .example file is committed
+terraform.tfvars
+*.auto.tfvars
+# Saved plans contain resolved values
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+# Keep the provider lock file: it pins provider versions and hashes
+!.terraform.lock.hcl

@@ -25,7 +25,7 @@ project is built around that reality:
 | Modeling: star schema, SCD2 built from CDC history | dbt on Trino (Phase 4) |
 | Orchestration with data-quality checks and freshness SLAs | Dagster (Phase 4) |
 | Observability | Prometheus + Grafana: CDC lag, consumer lag, freshness (Phase 5) |
-| Infrastructure as code and cost control | Terraform → S3 + Glue + Athena (Phase 6) |
+| Infrastructure as code and cost control | Terraform → S3 + Glue + Athena (Phase 6) 🟡 written, not applied |
 
 ## Architecture
 
@@ -59,7 +59,7 @@ Solid green: built. Dashed grey: planned. Details: [docs/architecture.md](docs/a
 | 3 | Spark Structured Streaming → Iceberg bronze/silver, deletes, late data, DLQ | ⏳ Next |
 | 4 | dbt on Trino (star schema, SCD2, tests), Dagster assets and checks | ⏳ |
 | 5 | Streamlit dashboard, Prometheus/Grafana monitoring and alerts | ⏳ |
-| 6 | Terraform on AWS (S3, Glue, Athena), scaling design doc, cost write-up | ⏳ |
+| 6 | Terraform on AWS (S3, Glue, Athena), scaling design doc, cost write-up | 🟡 Partly done: Terraform written and checked in CI ([6a](#aws-phase-6a-terraform)), not yet applied |
 
 ## Quickstart
 You need **Docker** (Docker Desktop with 4 GB of memory is enough through Phase 2) and `make`.
@@ -170,6 +170,20 @@ make test-e2e          # 4 tests on the running CDC stack (needs `make cdc-up`)
 Integration tests use their own `delivery_test` database and never touch your demo data. CI runs
 lint, unit, integration, the full CDC end-to-end suite, and a Docker smoke test.
 
+## AWS (Phase 6a): Terraform
+[`infra/terraform/`](infra/terraform/) describes the smallest AWS footprint for this lakehouse:
+an S3 lake bucket and an Athena results bucket (private, SSE-S3, TLS-only, lifecycle rules), Glue
+databases `bronze` / `silver` / `gold`, an Athena engine v3 workgroup with a **1 GiB scan cap per
+query**, one least-privilege IAM role for Spark and dbt, and a **$5/month budget alarm**. About
+$1/month in light use; `make tf-destroy` takes it to $0. Terraform, tflint and checkov run from
+pinned Docker images, so there is nothing to install.
+```bash
+make tf-validate tf-lint   # offline: what CI runs
+make tf-plan               # with YOUR AWS credentials; then tf-apply, tf-output, tf-destroy
+```
+Not applied yet: the [Terraform README](infra/terraform/README.md) has the apply → verify →
+destroy walkthrough, the switch from MinIO + REST catalog to S3 + Glue, and a cost table.
+
 ## Running on a laptop
 Each layer is a Compose **profile**, so you only run what the current phase needs. Through Phase 2
 the whole stack uses about 1 GB of RAM (Kafka Connect ~550 MB, Redpanda ~230 MB, Postgres ~60 MB,
@@ -194,12 +208,13 @@ cdc/postgres/         CDC role, publication and heartbeat setup; slot report
 cdc/src/cdc_tools/    `cdc` CLI: register, tail, verify, contracts
 contracts/            data contracts, one YAML per dataset
 docs/                 architecture, data model, ADRs, runbook, learning notes per phase
+infra/terraform/      AWS footprint as code: S3, Glue, Athena, IAM, Budgets (Phase 6a)
 ```
 
 ## Docs
 - [Architecture](docs/architecture.md) · [Data model and event catalog](docs/data-model.md) · [Data contracts](contracts/README.md) · [Runbook](docs/runbook.md)
 - [Architecture Decision Records](docs/adr/)
-- Learning notes: [Phase 1: OLTP modeling and the simulator](docs/learning/phase-1.md) · [Phase 2: CDC, Kafka and data contracts](docs/learning/phase-2.md)
+- Learning notes: [Phase 1: OLTP modeling and the simulator](docs/learning/phase-1.md) · [Phase 2: CDC, Kafka and data contracts](docs/learning/phase-2.md) · [Phase 6a: Terraform, least privilege and cost guardrails](docs/learning/phase-6a-terraform.md)
 
 ## License
 MIT
