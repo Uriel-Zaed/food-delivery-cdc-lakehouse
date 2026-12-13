@@ -111,3 +111,73 @@ How a change travels:
 restarts (proven by `make cdc-verify` after each failure drill). **Not guaranteed:** ordering
 across tables or partitions. A transaction's `order_items` events can arrive before its `orders`
 event, and Phase 3 must handle that.
+
+## Phase 3 (built): streaming lakehouse
+
+```mermaid
+flowchart LR
+    T[[cdc.app.TABLE<br/>Avro, 3 partitions]] -->|Kafka source<br/>maxOffsetsPerTrigger| Q1
+    SR[(Schema Registry)] -.->|writer schema per id| Q1
+    C[/"contracts/*.yaml"/] -.->|fields, rules| Q1
+    subgraph spark[Spark driver: local 2, 1.5 GB heap]
+        Q1[query cdc<br/>foreachBatch every 20 s]
+        Q2[query metrics_1m]
+        Q3[query metrics_15m]
+    end
+    Q1 -->|append + batch marker| B[(bronze.TABLE<br/>envelope as JSON)]
+    Q1 -->|invalid| DLQ[[dlq.TABLE]]
+    Q1 -->|invalid| QT[(bronze.quarantine)]
+    Q1 -->|MERGE INTO, LSN-guarded| S[(silver.TABLE<br/>merge-on-read)]
+    Q1 --> L[(silver.cdc_deletes)]
+    B -->|Iceberg stream: bronze.orders| Q2 & Q3
+    S -.->|zone lookup| Q2 & Q3
+    Q2 & Q3 -->|MERGE windows| RT[(rt.order_metrics_*)]
+    Q1 & Q2 & Q3 -->|progress, watermark, late rows| P[(rt.stream_progress)]
+    subgraph storage[MinIO + Iceberg REST catalog]
+        B
+        QT
+        S
+        L
+        RT
+        P
+        CK[(s3a://checkpoints)]
+    end
+    Q1 & Q2 & Q3 -.->|offsets, commits, state| CK
+    CAT[iceberg-rest<br/>state in Postgres DB iceberg_catalog] -.- storage
+```
+
+How one micro-batch of the `cdc` query works (`stream/src/lakehouse/pipeline.py`):
+1. Spark reads the next Kafka offsets for all `cdc.app.*` topics and writes them to the
+   checkpoint's offset log *before* processing (write-ahead).
+2. **Decode**: schema id from each message's 5-byte header → writer schema from the registry →
+   `from_avro` per id. `before` / `after` / `source` become JSON text.
+3. **Bronze**: one append per table, tagged with the query id and batch id as snapshot
+   properties. A replayed batch finds its marker and skips the append.
+4. **Gate**: the contract's `required`, `allowed` and `rules` as Spark SQL. Failures and
+   undecodable messages → `dlq.<table>` (original bytes + reason headers) → `bronze.quarantine`.
+5. **Silver**: latest change per key in the batch → drop stale events older than a recorded
+   delete → `MERGE INTO` guarded by LSN → record new deletes in `silver.cdc_deletes`.
+6. Spark writes the batch id to the checkpoint's commit log. Only now is the batch "done".
+
+A crash anywhere before step 6 replays the same offsets; steps 3-5 are idempotent, so the
+tables end up the same as if nothing had happened.
+
+| Table | Grain | Written by | Mode |
+|---|---|---|---|
+| `bronze.<table>` (8) | one row per Kafka message (incl. tombstones) | `cdc` | append, partitioned by `days(ingested_at)` |
+| `bronze.quarantine` | one row per rejected message, with `stage` and `reasons[]` | `cdc` | append |
+| `silver.<table>` (8) | one row per primary key: contracted fields + `_op`, `_lsn`, `_source_ts`, Kafka position | `cdc` | MERGE, merge-on-read |
+| `silver.cdc_deletes` | one row per applied delete: table, key, LSN | `cdc` | append |
+| `rt.order_metrics_1m` / `_15m` | zone × event-time window | `metrics_*` | MERGE (update mode) |
+| `rt.stream_progress` | one row per micro-batch per query | app main thread | append |
+
+**Guarantees:** every Kafka offset lands exactly once in bronze or quarantine; silver equals
+Postgres for every valid row, deletes included; windows are computed in event time and rows
+later than the 10-minute watermark are counted. **Not guaranteed:** consistency *across* tables
+at a point in time (a batch commits table by table; `order_items` can be ahead of `orders` for
+a few seconds), and DLQ topics are at-least-once.
+
+**Maintenance runs next to the stream.** `lake maintain` (a second, short-lived Spark) compacts
+files, rewrites delete files and expires snapshots while the queries keep committing. Iceberg's
+optimistic concurrency can then refuse a MERGE whose input files were just compacted; the app
+retries such a MERGE (it is idempotent), so the stream keeps running.

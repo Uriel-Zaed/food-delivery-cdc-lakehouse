@@ -6,7 +6,7 @@ Symptoms → cause → fix. Each phase adds the incidents its components can cau
 
 ### `make up` fails with "port is already allocated"
 Something else (often a local Postgres) uses port 5432.
-**Fix:** set `PG_HOST_PORT=5433` in `.env` (copy `.env.example`), then `make up`.
+**Fix:** set `POSTGRES_PORT=5433` in `.env` (copy `.env.example`), then `make up`.
 For integration tests also export `DATABASE_URL=postgresql://delivery:delivery@localhost:5433/delivery`.
 
 ### Simulator logs "data from a faster run reaches ..., so the clock starts there"
@@ -87,3 +87,74 @@ A table created outside the `app` schema is not captured: that's by design.
 Most likely the simulator was still writing (changes after the check started). Run `make stop-sim`
 and verify again. A persistent mismatch is a real bug: keep the topics (don't `make clean`) and
 replay it with `docker compose --profile tools run --rm cdc-tools tail <table> --from-beginning`.
+
+## Phase 3: streaming lakehouse
+
+Commands: `make stream-logs` (one JSON line per micro-batch), Spark UI at http://localhost:4040
+(the job description names the batch and step, e.g. `cdc batch 43: silver merge orders`),
+`make stream-verify`, `make lake-sql Q=...`, MinIO console at http://localhost:9001. Each incident
+below was reproduced on purpose; the numbers are real.
+
+### Spark was killed or crashed mid-batch
+**Symptom:** the `spark` container restarts (restart policy), or `stream-logs` shows
+`query cdc stopped: ...` followed by the container exiting.
+**What happens:** the checkpoint (`s3a://checkpoints/lakehouse/cdc`) has the batch's offsets but
+not its commit, so on restart Spark runs the *same* batch again. Bronze appends already done are
+skipped (`fd.batch-id` snapshot markers), silver MERGEs are LSN-guarded.
+Observed: `kill -9` at 17:15:18 during `cdc batch 43: silver merge courier_locations`, down 60 s.
+On restart batch 43 re-ran with the same 49 events, then batch 44 took the 60 s backlog.
+`make stream-verify`: 8,380 offsets, 0 duplicates, 0 gaps; silver equal to Postgres.
+**Fix:** none needed. `make stream-up` if it does not come back by itself. **Never delete a
+checkpoint to "fix" a stream**: Spark would restart from the earliest Kafka offsets (all of
+retention) and only the batch markers would stop it from double-appending.
+
+### `ValidationException: Cannot commit, missing data files` in the Spark log
+**Cause:** `make lake-maintain` compacted a table while a MERGE was writing to it. Iceberg's
+optimistic concurrency refuses the MERGE's commit because files it read are gone.
+Observed: the first maintenance run under traffic made the CDC query die on `silver.couriers`
+(the container restarted and replayed the batch, no data lost). The fix in code: conflicting
+MERGEs are retried up to 4 times (`merge_with_retry`), now logged as `commit conflict (attempt
+1/4), retrying`. A burst of these means maintenance runs too often or the trigger is too short.
+
+### `make stream-verify` reports gaps or duplicates
+**Gaps** usually mean Spark has not caught up: the command waits for the lake to reach Kafka's
+end offsets, but a FAILED query never will. Check `make stream-logs`. Gaps that stay after
+Spark caught up mean data was lost (a deleted checkpoint plus expired Kafka retention).
+**Duplicates** would mean an append ran twice: check the bronze table's snapshots for two with
+the same `fd.writer-id` and `fd.batch-id`
+(`make lake-sql Q="SELECT summary FROM bronze.orders.snapshots"`).
+
+### Silver differs from Postgres
+`stream-verify` separates real differences from **quarantined** rows: an order whose latest change
+broke a contract rule (e.g. `tip_is_reasonable`) is *expected* to hold its last valid state in
+silver. Its rows are in `bronze.quarantine` and on `dlq.<table>`; the headers `dlq.stage`,
+`dlq.reasons`, `dlq.source` (topic/partition/offset) say why and where from.
+**Fix the data, not the lake:** once the app writes a valid value again, the next change replaces
+the row in silver.
+
+### Decode errors in quarantine (`decode:schema_not_found`, `decode:avro`)
+The message was not Confluent Avro, or its schema id is not in the registry (deleted subject,
+other cluster). The bytes are kept in `bronze.quarantine` and on the DLQ for replay. Silver for
+that key is now behind; it catches up with the key's next change.
+
+### MinIO or the REST catalog went away
+**Symptom:** `query cdc stopped: ... Connection refused` / `UnknownHostException`, container restarts
+until the store is back, then the stream resumes from its checkpoint.
+Observed: MinIO stopped for 46 s under traffic. The metrics query failed after the AWS SDK's
+retries (`UnknownHostException: minio`, 6 attempts), the app exited, Docker restarted it once,
+and the queries started again 7 s after MinIO was back; the next batch took the backlog. No data
+lost: Kafka kept the events and the checkpoint knew where to resume.
+**Fix:** bring the store back (`docker compose --profile lake up -d minio iceberg-rest`). If
+Spark gave up, `make stream-up`.
+
+### The lake is slow to query / thousands of small files
+One file per table per batch (every 20 s) plus a delete file per MERGE adds up: after 45 minutes
+the lake had 1,298 data files and 449 delete files. **Fix:** `make lake-maintain` (41 s for all
+21 tables: 1,298 → 21 data files, 449 → 0 delete files). `EXPIRE_MINUTES=5` also removes old
+snapshots (1,427 → 353). Expired snapshots can't be time-travelled to.
+
+### Spark container near its memory limit
+Observed steady state: Spark 2.0-2.4 GB of its 3 GB cap (heap 1.5 GB, plus Metaspace, code cache,
+Netty direct buffers and RocksDB state, all capped). If it gets OOM-killed, check
+`docker stats`, then lower `LAKE_MAX_OFFSETS_PER_TRIGGER` (default 20,000 events per batch) so a
+backlog is taken in smaller bites.
