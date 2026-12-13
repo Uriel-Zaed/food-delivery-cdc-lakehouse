@@ -26,6 +26,12 @@ jobs:
         with:
           path: ~/.cache/fd-lakehouse/jars
           key: spark-jars-${{ hashFiles('stream/jars.lock') }}
+      - uses: actions/setup-java@v6
+        with:
+          # Spark 4.1's Hadoop client breaks on Java 24+ ("getSubject is not supported"),
+          # and the runner's default Java moves on; pin the version Spark is tested with.
+          distribution: temurin
+          java-version: "17"
       - run: pytest -m "not integration and not e2e"
 
   integration:
@@ -95,13 +101,19 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Free runner disk (the Spark, Connect and Redpanda images need several GB)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system df
+          df -h /
       - run: pip install -e ".[dev]"
       - name: Start CDC, the lake and the Spark stream
         run: make stream-up
       - run: pytest -m lake
       - name: Logs on failure
-        if: failure()
-        run: docker compose --profile '*' logs --tail 300 spark iceberg-rest minio connect
+        if: failure() || cancelled()
+        run: df -h / && docker compose --profile '*' logs --tail 300 spark iceberg-rest minio connect
 
   docker:
     runs-on: ubuntu-latest
