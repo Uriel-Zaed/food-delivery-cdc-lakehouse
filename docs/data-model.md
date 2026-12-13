@@ -81,6 +81,7 @@ erDiagram
 | **`courier_locations` is one row per courier, overwritten.** | The highest-volume change in the app. Downstream it is the "keep only the latest version per key" (dedup) test case. |
 | **Partial index** `orders_active_idx WHERE status IN (...)`. | The app only looks up in-flight orders. The index stays small however many delivered orders pile up. |
 | **Forward-only, checksummed migrations** (`app_db/migrations`). | An applied migration never changes. Schema changes become a new file, which is also what Phase 2's schema-evolution demo uses. |
+| **Migration 002 adds `orders.promo_code` (nullable, no default).** | The model additive change: no table rewrite, old rows untouched, and a CDC schema that stays compatible in both directions. The simulator uses the column only once it exists. |
 
 ## Event catalog: what the simulator writes
 
@@ -109,7 +110,7 @@ erDiagram
 - `SIM_LATE_SYNC_PCT`: the "delivered" write lands 2–20 min late but keeps the true `delivered_at`. That is **late data** for the streaming watermark.
 - `SIM_POISON_PCT`: a tip of 50× the subtotal. It passes the DB constraints but breaks a business rule, so the **data contract** must catch it and route it to the DLQ.
 - `SIM_BURST_MULTIPLIER`: a traffic spike. Couriers run out, `no_courier` cancellations rise, and consumer lag should alert.
-- A schema-change knob arrives in Phase 2, together with migration `002`.
+- `SIM_PROMO_CODE_PCT`: share of orders with a promo code, once migration `002` added the column (the schema-evolution demo).
 
 ## Invariants (tested)
 `simulator/tests/integration/test_simulation_invariants.py` runs the simulator against real
@@ -117,3 +118,8 @@ Postgres and checks, with SQL, that:
 lifecycle timestamps are in order · delivered orders went through every step with a courier ·
 every order has at least one line · subtotal = sum of lines · no courier works two orders ·
 every busy courier has an active order. These same rules become dbt tests in Phase 4.
+
+## Change topics (Phase 2)
+Every table in the `app` schema becomes a topic `cdc.app.<table>` with 3 partitions, keyed by
+primary key, holding Avro-encoded Debezium envelopes. The fields and guarantees per dataset are
+in the [data contracts](../contracts/README.md).

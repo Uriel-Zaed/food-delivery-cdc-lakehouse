@@ -7,8 +7,9 @@ A simulated production app writes real **inserts, updates and deletes** to Postg
 behind it captures every change (CDC), streams it into **Apache Iceberg**, models it with **dbt**,
 and orchestrates, tests and monitors the whole thing.
 
-> **Status: Phase 1 of 6 complete.** The app and its database run, and the simulator produces a
-> realistic change stream. See the [roadmap](#roadmap). Every phase ends with a working demo.
+> **Status: Phase 2 of 6 complete.** Every row change in the app database is captured by
+> Debezium, published to Redpanda as Avro, and governed by data contracts and Schema Registry
+> compatibility rules. See the [roadmap](#roadmap). Every phase ends with a working demo.
 
 ## Why this project
 Most portfolio pipelines read append-only events. Real source systems **update and delete** rows.
@@ -17,10 +18,10 @@ project is built around that reality:
 
 | Skill | Where |
 |---|---|
-| Change data capture: updates and deletes, not only appends | Postgres WAL → Debezium (Phase 2) |
+| Change data capture: updates and deletes, not only appends | Postgres WAL → Debezium (Phase 2) ✅ |
+| Data contracts and schema evolution | contract YAML + Avro + Schema Registry `FULL_TRANSITIVE` (Phase 2) ✅ |
 | Streaming: watermarks, windows, late data, exactly-once | Spark Structured Streaming (Phase 3) |
 | Open table format: MERGE, compaction, time travel | Apache Iceberg on MinIO / S3 (Phase 3) |
-| Data contracts and schema evolution | Avro + Schema Registry, contract YAML, DLQ (Phase 2–3) |
 | Modeling: star schema, SCD2 built from CDC history | dbt on Trino (Phase 4) |
 | Orchestration with data-quality checks and freshness SLAs | Dagster (Phase 4) |
 | Observability | Prometheus + Grafana: CDC lag, consumer lag, freshness (Phase 5) |
@@ -31,8 +32,9 @@ project is built around that reality:
 ```mermaid
 flowchart LR
     SIM[Python simulator<br/>the 'app'] -->|INSERT / UPDATE / DELETE| PG[(Postgres<br/>wal_level=logical)]
-    PG -.->|WAL, logical slot| DBZ[Debezium<br/>Kafka Connect]
-    DBZ -.->|Avro| RP[[Redpanda<br/>+ Schema Registry]]
+    PG -->|WAL, logical slot| DBZ[Debezium<br/>Kafka Connect]
+    DBZ -->|Avro, keyed by PK| RP[[Redpanda<br/>+ Schema Registry]]
+    CON[/data contracts/] -.->|compatibility rules| RP
     RP -.-> SPARK[Spark Structured<br/>Streaming]
     RP -.-> DLQ[[dlq.* topics]]
     SPARK -.->|bronze · silver · rt metrics| ICE[(Iceberg on MinIO)]
@@ -44,8 +46,8 @@ flowchart LR
 
     classDef done fill:#d4f4dd,stroke:#2d7a3e,color:#000
     classDef planned fill:#f4f4f4,stroke:#999,stroke-dasharray: 4 4,color:#555
-    class SIM,PG done
-    class DBZ,RP,SPARK,DLQ,ICE,TRINO,DBT,DAG,ST,PROM planned
+    class SIM,PG,DBZ,RP,CON done
+    class SPARK,DLQ,ICE,TRINO,DBT,DAG,ST,PROM planned
 ```
 Solid green: built. Dashed grey: planned. Details: [docs/architecture.md](docs/architecture.md).
 
@@ -53,43 +55,77 @@ Solid green: built. Dashed grey: planned. Details: [docs/architecture.md](docs/a
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Repo, Docker Compose, Postgres schema, order simulator, tests, CI | ✅ Done |
-| 2 | Debezium + Redpanda + Schema Registry, data contracts, schema evolution | ⏳ Next |
-| 3 | Spark Structured Streaming → Iceberg bronze/silver, deletes, late data, DLQ | ⏳ |
+| 2 | Debezium + Redpanda + Schema Registry, data contracts, schema evolution, failure drills | ✅ Done |
+| 3 | Spark Structured Streaming → Iceberg bronze/silver, deletes, late data, DLQ | ⏳ Next |
 | 4 | dbt on Trino (star schema, SCD2, tests), Dagster assets and checks | ⏳ |
 | 5 | Streamlit dashboard, Prometheus/Grafana monitoring and alerts | ⏳ |
 | 6 | Terraform on AWS (S3, Glue, Athena), scaling design doc, cost write-up | ⏳ |
 
 ## Quickstart
-You need **Docker** (Docker Desktop with about 4 GB of memory is plenty for Phase 1) and `make`.
+You need **Docker** (Docker Desktop with 4 GB of memory is enough through Phase 2) and `make`.
 No local Python is needed to run the demo.
 
+### 1. The app
 ```bash
 make up          # start Postgres (logical WAL on)
 make seed        # migrate + load 8 zones, 40 restaurants, ~480 dishes, 150 couriers, 2,000 customers
 make simulate    # start the app simulator in the background, in real time
-make stats       # run it again every few seconds: watch orders move and changes add up
-make stop-sim    # stop the simulator (data is kept)
+make stats       # orders by status, and insert/update/delete counters per table
 ```
 
-Want a lot of data quickly? `make simulate-fast` runs 5 simulated hours in 5 real minutes.
-Fast runs write event times in the future, so run `make clean seed` before a live demo.
-
-What `make stats` shows after `make simulate-fast` (a real run: 36,668 events, 0 errors):
+### 2. Change data capture
+```bash
+make cdc-up      # Redpanda + Schema Registry, Kafka Connect/Debezium, Console; registers the connector
+make cdc-tail    # watch every change live (TABLES="orders customers" to filter)
 ```
-    table_name     | live_rows | inserts | updates | deletes
--------------------+-----------+---------+---------+---------
- courier_locations |       150 |     150 |   31942 |       0
- orders            |       829 |     827 |    3009 |       0
- couriers          |       150 |     150 |    2393 |       0
- customers         |      2081 |    2103 |      47 |      22
- order_items       |      1625 |    1673 |      22 |      50
- menu_items        |       480 |     491 |     164 |      11
+Open **http://localhost:8080** (Redpanda Console) for topics, Avro-decoded messages, schemas and
+the connector. A slice of `make cdc-tail`:
 ```
-Updates outnumber inserts, and deletes are real. Some updates come from no app code at all:
-deleting a customer or a dish runs `ON DELETE SET NULL` on their orders and order lines. That is exactly the change stream that a
-nightly `SELECT ... WHERE updated_at > ...` extract would get wrong, and CDC gets right.
+customers   DELETE    customer_id=841     p0@671  was customer_id=841, full_name=Anna Guit, ...   [lsn=42834392 tx=35820 capture_lag=349ms]
+customers   TOMBSTONE customer_id=841     p0@672  (value=null: lets a compacted topic forget this key)
+menu_items  UPDATE    menu_item_id=471    p2@167  price_cents: 1400 -> 1500                         [lsn=42948624 tx=35949 capture_lag=460ms]
+orders      UPDATE    order_id=826        p2@265  status: placed -> accepted; accepted_at: None -> 2026-12-13T20:15:16Z
+orders      UPDATE    order_id=826        p2@266  courier_id: None -> 126                           [same tx=36067]
+```
 
-Useful targets: `make help`, `make psql`, `make logs`, `make down`, `make clean` (deletes data).
+### 3. Prove nothing was lost
+```bash
+make stop-sim
+make cdc-verify  # replays every topic from offset 0 and compares it with Postgres, field by field
+```
+```
+table                   events (c/u/d/r)   db rows  replayed  result
+app.customers           0/0/1/2081            2080      2080  OK
+app.order_items         14/0/0/1623           1637      1637  OK
+app.orders              5/4/0/827              832       832  OK
+...
+```
+
+### 4. Data contracts
+```bash
+make contracts-check   # does Postgres, and the live Schema Registry, still honour every contract?
+make contracts-whatif  # ask the registry which schema changes it would accept
+```
+```
+cdc.app.orders-value (version 1, compatibility FULL_TRANSITIVE):
+  ACCEPTED  add an optional column (nullable, default null)
+  REJECTED  add a required column (NOT NULL, no default)
+  REJECTED  drop a required column (restaurant_id)
+  REJECTED  change a column's type (subtotal_cents: int -> string)
+```
+
+Useful targets: `make help`, `make cdc-status`, `make cdc-slot` (WAL held by the replication
+slot), `make cdc-pause` / `make cdc-resume`, `make psql`, `make down`, `make clean` (deletes data).
+
+### Schema evolution demo
+```bash
+make clean
+MIGRATE_TARGET=001 make cdc-up                                # the app on its original schema
+docker compose --profile core --profile sim up -d simulator   # orders flow: Avro schema version 1
+make migrate                       # 002 adds orders.promo_code (nullable) while the app runs
+docker compose --profile core --profile sim restart simulator # the app starts writing promo codes
+curl -s localhost:18081/subjects/cdc.app.orders-value/versions   # [1,2]: accepted, no consumer breaks
+```
 
 ### Simulator knobs
 Set them in `.env` (copy `.env.example`) or pass them as flags:
@@ -101,7 +137,11 @@ Set them in `.env` (copy `.env.example`) or pass them as flags:
 | `SIM_BURST_MULTIPLIER` | `1` | chaos: traffic spike (couriers run out, orders get cancelled) |
 | `SIM_LATE_SYNC_PCT` | `0` | chaos: deliveries written 2–20 min late with the true `delivered_at` |
 | `SIM_POISON_PCT` | `0` | chaos: tips that pass DB constraints but break a business rule |
+| `SIM_PROMO_CODE_PCT` | `0.15` | share of orders with a promo code (after migration 002) |
 | `SIM_SEED` | `42` | same seed → same history |
+
+`make simulate-fast` runs 5 simulated hours in 5 real minutes. Fast runs write event times in
+the future, so run `make clean seed` before a live demo.
 
 ## What the app does
 Orders move `placed → accepted → picked_up → delivered`, or get `cancelled` at any stage
@@ -109,33 +149,57 @@ Orders move `placed → accepted → picked_up → delivered`, or get `cancelled
 their location. Menus change prices and add or remove dishes. Customers sign up, move, and delete
 their accounts. The full event catalog and ERD are in [docs/data-model.md](docs/data-model.md).
 
+## Tested failure modes
+Each one was run on purpose; results and fixes are in the [runbook](docs/runbook.md).
+
+| Drill | What happened | Data loss |
+|---|---|---|
+| `kill -9` Kafka Connect mid-traffic | slot went inactive and held WAL; on restart Debezium resumed from its last committed LSN | none (`cdc-verify` OK) |
+| Pause the connector 2 minutes | retained WAL grew 29 kB → 252 kB; drained within 15 s of resume | none |
+| Stop Postgres under the connector | retriable error, backoff, automatic reconnect, task stayed RUNNING | none |
+| Ship `tip_cents int → bigint` | contract check flags it; at runtime the registry returns 409 and the task FAILS instead of publishing an incompatible schema | none, but the slot holds WAL until someone acts |
+
 ## Development
 ```bash
-make venv              # Python 3.12 venv with dev tools
+make venv              # local venv with dev tools (Python 3.11+, picked by .python-version)
 make lint              # ruff
-make test-unit         # 40 fast tests, no database
-make test-integration  # runs the simulator against real Postgres and checks business invariants
+make test-unit         # 48 fast tests, no database
+make test-integration  # 11 tests: simulator invariants + contract checks against real Postgres
+make test-e2e          # 4 tests on the running CDC stack (needs `make cdc-up`)
 ```
-Integration tests use their own `delivery_test` database and never touch your demo data.
+Integration tests use their own `delivery_test` database and never touch your demo data. CI runs
+lint, unit, integration, the full CDC end-to-end suite, and a Docker smoke test.
 
 ## Running on a laptop
-Each layer is a Compose **profile**, so you only run what the current phase needs. Phase 1 uses
-under 1 GB of RAM. The heavy JVM services (Kafka Connect, Spark, Trino) arrive in later phases,
-with memory caps. See [ADR 0007](docs/adr/0007-compose-profiles-for-laptop-limits.md).
+Each layer is a Compose **profile**, so you only run what the current phase needs. Through Phase 2
+the whole stack uses about 1 GB of RAM (Kafka Connect ~550 MB, Redpanda ~230 MB, Postgres ~60 MB,
+Console ~50 MB). Spark and Trino arrive later, with memory caps.
+See [ADR 0007](docs/adr/0007-compose-profiles-for-laptop-limits.md).
+
+| Port | Service |
+|---|---|
+| 5432 | Postgres |
+| 8080 | Redpanda Console |
+| 8083 | Kafka Connect REST API |
+| 18081 | Schema Registry |
+| 19092 | Kafka API (from the host) |
 
 ## Repository layout
 ```
 app_db/migrations/    numbered SQL migrations (forward-only, checksummed)
-app_db/stats.sql      the `make stats` report
-simulator/src/        the app simulator: engine, actors, state machine, Postgres repository
-simulator/tests/      unit tests (in-memory) and integration tests (Postgres)
+simulator/            the app simulator: engine, actors, state machine, Postgres repository
+cdc/connect/          Kafka Connect image: Debezium + Confluent Avro converter (pinned, checksummed)
+cdc/connectors/       the Debezium connector config (config as code)
+cdc/postgres/         CDC role, publication and heartbeat setup; slot report
+cdc/src/cdc_tools/    `cdc` CLI: register, tail, verify, contracts
+contracts/            data contracts, one YAML per dataset
 docs/                 architecture, data model, ADRs, runbook, learning notes per phase
 ```
 
 ## Docs
-- [Architecture](docs/architecture.md) · [Data model and event catalog](docs/data-model.md) · [Runbook](docs/runbook.md)
+- [Architecture](docs/architecture.md) · [Data model and event catalog](docs/data-model.md) · [Data contracts](contracts/README.md) · [Runbook](docs/runbook.md)
 - [Architecture Decision Records](docs/adr/)
-- Learning notes: [Phase 1: OLTP modeling and the simulator](docs/learning/phase-1.md)
+- Learning notes: [Phase 1: OLTP modeling and the simulator](docs/learning/phase-1.md) · [Phase 2: CDC, Kafka and data contracts](docs/learning/phase-2.md)
 
 ## License
 MIT

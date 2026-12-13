@@ -80,3 +80,34 @@ order_step(picked_up) ─▶ ... ─▶ order_step(delivered) ─▶ courier rel
   carries on. It never lets simulated time go backwards.
 
 Decisions and trade-offs are recorded as [ADRs](adr/).
+
+## Phase 2 (built): change data capture
+
+```mermaid
+flowchart LR
+    APP[simulator] -->|txn| PG[(Postgres<br/>publication dbz_app<br/>slot dbz_app)]
+    PG -->|pgoutput stream| DBZ[Debezium task<br/>Kafka Connect]
+    DBZ -->|register / look up schema| SR[(Schema Registry<br/>FULL_TRANSITIVE per subject)]
+    DBZ -->|Avro, key = primary key| T[[cdc.app.TABLE<br/>3 partitions, 24 h]]
+    DBZ -->|offsets: last LSN| OFF[[_connect_offsets]]
+    DBZ -->|every 10 s| HB[(cdc.heartbeat)]
+    C[/"contracts/*.yaml"/] -->|check-source in CI| PG
+    C -->|compatibility| SR
+    T --> TOOLS[cdc tail / verify]
+    T --> CON[Redpanda Console]
+```
+
+How a change travels:
+1. The app commits a transaction. Postgres writes it to the WAL.
+2. The `pgoutput` plugin decodes the WAL for tables in the publication and streams it over the
+   replication slot `dbz_app`.
+3. Debezium turns each row change into an envelope (`before`, `after`, `op`, `source.lsn`, `txId`…),
+   registers its Avro schema (rejected if it breaks compatibility) and produces to
+   `cdc.app.<table>`, keyed by primary key.
+4. Every 5 s, Connect commits the last LSN it has produced to `_connect_offsets`. Debezium then
+   *confirms* that LSN to Postgres, and Postgres can recycle older WAL.
+
+**Guarantees:** per-key ordering (key → partition), at-least-once delivery, no loss across
+restarts (proven by `make cdc-verify` after each failure drill). **Not guaranteed:** ordering
+across tables or partitions. A transaction's `order_items` events can arrive before its `orders`
+event, and Phase 3 must handle that.
