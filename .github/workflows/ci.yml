@@ -85,3 +85,15 @@ jobs:
           make seed
           docker compose --profile core --profile sim run --rm simulator run --speed 0 --duration-minutes 60
           make stats
+
+  terraform:
+    # Static checks only: CI has no AWS credentials, and nothing here talks to AWS.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: terraform fmt
+        run: make tf-fmt-check
+      - name: terraform validate
+        run: make tf-validate
+      - name: tflint + checkov
+        run: make tf-lint

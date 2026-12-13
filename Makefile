@@ -128,3 +128,48 @@ test-e2e: ## End-to-end CDC tests (needs `make cdc-up`)
 	$(PY) -m pytest -m e2e
 
 test: test-unit test-integration ## All tests
+
+# ---------- AWS infrastructure (Phase 6, Terraform) ----------
+# Terraform, tflint and checkov run from pinned Docker images: nothing to install on the host.
+# fmt / validate / lint never talk to AWS. plan / apply / destroy use YOUR credentials
+# (~/.aws profile or AWS_* environment variables) and never run in CI. See infra/terraform/README.md.
+TF_VERSION := 1.17.3
+TFLINT_VERSION := v0.66.0
+CHECKOV_VERSION := 3.4.15
+TF_DIR := $(CURDIR)/infra/terraform
+TF_RUN := docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp -v $(TF_DIR):/workspace -w /workspace
+TF := $(TF_RUN) hashicorp/terraform:$(TF_VERSION)
+TF_AWS := $(TF_RUN) -it -v $(HOME)/.aws:/tmp/.aws:ro -e AWS_PROFILE -e AWS_REGION -e AWS_ACCESS_KEY_ID \
+	-e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e TF_VAR_budget_alert_email hashicorp/terraform:$(TF_VERSION)
+
+.PHONY: tf-fmt tf-fmt-check tf-validate tf-lint tf-plan tf-apply tf-output tf-destroy tf-upgrade
+tf-fmt: ## Format the Terraform files in place
+	$(TF) fmt -recursive
+
+tf-fmt-check: ## Fail if any Terraform file is not formatted (what CI runs)
+	$(TF) fmt -check -recursive -diff
+
+tf-validate: ## Validate the Terraform config offline (no AWS credentials, no backend)
+	$(TF) init -backend=false -input=false
+	$(TF) validate
+
+tf-lint: ## tflint (AWS ruleset) and checkov security scan, offline
+	$(TF_RUN) --entrypoint sh ghcr.io/terraform-linters/tflint:$(TFLINT_VERSION) -c 'tflint --init && tflint --recursive'
+	docker run --rm -v $(TF_DIR):/tf bridgecrew/checkov:$(CHECKOV_VERSION) -d /tf --framework terraform --compact --quiet
+
+tf-plan: ## Plan against YOUR AWS account (needs credentials and terraform.tfvars; never run in CI)
+	$(TF_AWS) init -input=false
+	$(TF_AWS) plan -input=false -out=tfplan
+
+tf-apply: ## Apply the plan saved by `make tf-plan` (creates billable resources)
+	$(TF_AWS) apply -input=false tfplan
+
+tf-output: ## Print bucket, Glue databases, workgroup and role ARN for Spark/dbt config
+	$(TF_AWS) output
+
+tf-destroy: ## Delete everything Terraform created (back to zero cost)
+	$(TF_AWS) destroy
+
+tf-upgrade: ## Upgrade providers within the pinned range and re-lock for Linux and macOS
+	$(TF) init -backend=false -upgrade -input=false
+	$(TF) providers lock -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_amd64 -platform=darwin_arm64
